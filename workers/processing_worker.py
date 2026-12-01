@@ -677,15 +677,18 @@ async def process_media_task(
                                 title=item_title,
                                 max_file_size_bytes=max_file_size_bytes,
                             )
-                            (
-                                raw_path,
-                                processed,
-                                dl_ms_run,
-                                mux_ms_run,
-                            ) = await _download_and_mux(fallback_adapter, req, selected_fmt)
-                            download_ms += dl_ms_run
-                            mux_ms += mux_ms_run
-                            recovered = True
+                            try:
+                                (
+                                    raw_path,
+                                    processed,
+                                    dl_ms_run,
+                                    mux_ms_run,
+                                ) = await _download_and_mux(fallback_adapter, req, selected_fmt)
+                                download_ms += dl_ms_run
+                                mux_ms += mux_ms_run
+                                recovered = True
+                            except MediaSaveoError:
+                                recovered = False
                 if not recovered:
                     raise
 

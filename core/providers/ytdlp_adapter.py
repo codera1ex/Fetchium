@@ -39,7 +39,9 @@ _DEFAULT_EXPAND_SHORT_URL_SAFELY = expand_short_url_safely
 logger = get_logger("core.providers.ytdlp")
 
 _DRM_MARKERS = (
+    "[drm]",
     "drm protected",
+    "use drm protection",
     "is drm",
     "has drm",
     "widevine",
@@ -143,13 +145,36 @@ def resolve_impersonate_target(preferred: str = "chrome") -> Any | None:
             available = available_getter()
             if not available:
                 return None
-            for target, _handler in available:
-                if getattr(target, "client", None) == preferred:
-                    return target
+            if any(getattr(target, "client", None) == preferred for target, _handler in available):
+                return ImpersonateTarget.from_str(preferred)
             return available[0][0]
         return ImpersonateTarget.from_str(preferred)
     except Exception:
         return None
+
+
+def _build_impersonate_opts(base_opts: dict[str, Any], target: Any) -> dict[str, Any]:
+    """Build yt-dlp options for Cloudflare impersonation without conflicting custom UA headers."""
+    imp_opts = dict(base_opts)
+    imp_opts["impersonate"] = target
+    imp_opts.pop("http_chunk_size", None)
+    imp_opts.pop("external_downloader", None)
+    imp_opts.pop("external_downloader_args", None)
+
+    target_str = str(target) if target is not None else "chrome"
+    existing_args = dict(imp_opts.get("extractor_args") or {})
+    generic_args = dict(existing_args.get("generic") or {})
+    generic_args["impersonate"] = [target_str]
+    existing_args["generic"] = generic_args
+    imp_opts["extractor_args"] = existing_args
+
+    raw_headers = dict(imp_opts.get("http_headers") or {})
+    referer = raw_headers.get("Referer") or raw_headers.get("referer")
+    if referer:
+        imp_opts["http_headers"] = {"Referer": referer}
+    else:
+        imp_opts.pop("http_headers", None)
+    return imp_opts
 
 
 def is_transient_range_or_conn_error(exc: Exception) -> bool:
@@ -234,9 +259,15 @@ def _resolve_nonempty_download(downloaded_path: Path, workspace_dir: Path) -> Pa
     raise yt_dlp.utils.DownloadError("ERROR: The downloaded file is empty")
 
 
-def _classify_ytdlp_error(exc: Exception) -> MediaSaveoError:
+def _classify_ytdlp_error(
+    exc: Exception,
+    *,
+    cloudflare_challenged: bool = False,
+) -> MediaSaveoError:
     msg = str(exc).lower()
-    if is_cloudflare_or_bot_403_error(exc):
+    if is_cloudflare_or_bot_403_error(exc) or (
+        cloudflare_challenged and ("http error 403" in msg or "403: forbidden" in msg)
+    ):
         return MediaSaveoError(
             ErrorCode.SOURCE_UNAVAILABLE,
             str(exc),
@@ -439,15 +470,15 @@ class YtDlpAdapter(BaseProviderAdapter):
         except TimeoutError as exc:
             raise MediaSaveoError(ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out.") from exc
         except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as exc:
-            if is_cloudflare_or_bot_403_error(exc):
+            cloudflare_challenged = is_cloudflare_or_bot_403_error(exc)
+            if cloudflare_challenged:
                 impersonate_target = resolve_impersonate_target()
                 if impersonate_target is not None:
                     logger.warning(
                         "ytdlp_discovery_cloudflare_impersonate_retry",
                         error=str(exc),
                     )
-                    imp_opts = dict(opts)
-                    imp_opts["impersonate"] = impersonate_target
+                    imp_opts = _build_impersonate_opts(opts, impersonate_target)
                     try:
                         info = await asyncio.wait_for(
                             asyncio.to_thread(self._extract_info_sync, target_url, imp_opts),
@@ -463,10 +494,11 @@ class YtDlpAdapter(BaseProviderAdapter):
                     logger.info("ytdlp_impersonate_unavailable", stage="discovery")
 
             if not info:
-                classified = _classify_ytdlp_error(exc)
-                if (
-                    is_pinterest_url(target_url) or is_cloudflare_or_bot_403_error(exc)
-                ) and classified.code in {
+                classified = _classify_ytdlp_error(
+                    exc,
+                    cloudflare_challenged=cloudflare_challenged,
+                )
+                if (is_pinterest_url(target_url) or cloudflare_challenged) and classified.code in {
                     ErrorCode.ACCESS_RESTRICTED,
                     ErrorCode.SOURCE_UNSUPPORTED,
                     ErrorCode.SOURCE_UNAVAILABLE,
@@ -775,9 +807,10 @@ class YtDlpAdapter(BaseProviderAdapter):
         try:
             downloaded_path = await _execute_attempt(opts)
         except (TimeoutError, yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as exc:
-            if isinstance(
+            cloudflare_challenged = isinstance(
                 exc, (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError)
-            ) and is_cloudflare_or_bot_403_error(exc):
+            ) and is_cloudflare_or_bot_403_error(exc)
+            if cloudflare_challenged:
                 impersonate_target = resolve_impersonate_target()
                 if impersonate_target is not None:
                     logger.warning(
@@ -786,11 +819,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                         error=str(exc),
                     )
                     _clean_partial_files(workspace_dir)
-                    imp_opts = dict(opts)
-                    imp_opts["impersonate"] = impersonate_target
-                    imp_opts.pop("http_chunk_size", None)
-                    imp_opts.pop("external_downloader", None)
-                    imp_opts.pop("external_downloader_args", None)
+                    imp_opts = _build_impersonate_opts(opts, impersonate_target)
                     try:
                         downloaded_path = await _execute_attempt(imp_opts)
                         if downloaded_path.stat().st_size > request.max_file_size_bytes:
@@ -803,7 +832,10 @@ class YtDlpAdapter(BaseProviderAdapter):
                             ErrorCode.JOB_TIMEOUT, "Media download timed out."
                         ) from imp_to_exc
                     except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as imp_dl_exc:
-                        exc = imp_dl_exc
+                        raise _classify_ytdlp_error(
+                            imp_dl_exc,
+                            cloudflare_challenged=True,
+                        ) from imp_dl_exc
                 else:
                     logger.info(
                         "ytdlp_impersonate_unavailable",

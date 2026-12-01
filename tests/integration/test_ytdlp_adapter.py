@@ -179,3 +179,29 @@ async def test_ytdlp_cloudflare_403_not_drm_and_handles_impersonate_fallback(
     assert res.exists()
     assert len(attempts) == 2
     assert attempts[1]["impersonate"] == "target:chrome"
+    assert attempts[1]["extractor_args"]["generic"]["impersonate"] == ["target:chrome"]
+    assert "User-Agent" not in (attempts[1].get("http_headers") or {})
+
+    # 3. If impersonate retry still gets plain 403, Cloudflare maps to SOURCE_UNAVAILABLE
+    def fake_download_still_403(_self: YtDlpAdapter, _url: str, opts: dict[str, Any]) -> Path:
+        if "impersonate" in opts:
+            raise yt_dlp.utils.DownloadError(
+                "ERROR: [generic] Unable to download webpage: HTTP Error 403: Forbidden"
+            )
+        raise cf_err
+
+    monkeypatch.setattr(YtDlpAdapter, "_download_sync", fake_download_still_403)
+    with pytest.raises(MediaSaveoError) as cf_after_imp_exc:
+        await adapter.download(req, tmp_path)
+    assert cf_after_imp_exc.value.code == ErrorCode.SOURCE_UNAVAILABLE
+    assert "drm" not in cf_after_imp_exc.value.user_message.lower()
+
+    # 4. KnownDRMIE ([DRM] extractor) explicitly maps to ACCESS_RESTRICTED
+    known_drm = _classify_ytdlp_error(
+        yt_dlp.utils.DownloadError(
+            "ERROR: [DRM] The requested site is known to use DRM protection. "
+            "It will NOT be supported."
+        )
+    )
+    assert known_drm.code == ErrorCode.ACCESS_RESTRICTED
+    assert "DRM-protected" in known_drm.user_message
