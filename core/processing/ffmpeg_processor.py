@@ -347,6 +347,24 @@ class FFmpegProcessor:
             if fast_remux:
                 cmd.extend(["-c", "copy", "-movflags", "+faststart", str(output_path)])
                 return cmd, True
+            vcodec = (probe.video_codec or "").lower()
+            if vcodec in {"h264", "avc1"}:
+                cmd.extend(
+                    [
+                        "-threads",
+                        "0",
+                        "-c:v",
+                        "copy",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "128k",
+                        "-movflags",
+                        "+faststart",
+                        str(output_path),
+                    ]
+                )
+                return cmd, False
             cmd.extend(
                 [
                     "-threads",
@@ -354,9 +372,9 @@ class FFmpegProcessor:
                     "-c:v",
                     "libx264",
                     "-preset",
-                    "veryfast",
+                    "ultrafast",
                     "-crf",
-                    "23",
+                    "25",
                     "-c:a",
                     "aac",
                     "-b:a",

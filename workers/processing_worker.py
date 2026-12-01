@@ -19,11 +19,12 @@ from aiogram.types import InlineKeyboardMarkup
 from bot.keyboards.media import build_post_delivery_keyboard
 from bot.services.callback_store import RedisCallbackStore
 from bot.services.delivery_transport import AiogramDeliveryTransport
+from core.cache.media_cache import TwoTierMediaCache
 from core.config import get_settings
 from core.contracts.media import MediaFormat, OutputKind, ProcessedOutput, ProcessingRequest
 from core.delivery.auto_delete import schedule_message_autodelete
 from core.delivery.mtproto_client import BotTokenMTProtoUploader, is_mtproto_configured
-from core.delivery.router import HybridDeliveryRouter
+from core.delivery.router import HybridDeliveryRouter, is_cache_bypass_url
 from core.errors.taxonomy import ErrorCode, MediaSaveoError, get_user_safe_message
 from core.logging import (
     bind_request_context,
@@ -116,6 +117,8 @@ async def process_media_task(
     extract_ms = round(float(task.extract_ms or 0.0), 2)
     bg_tasks: set[asyncio.Task[Any]] = set()
     used_cache_hit = bool(task.cache_hit)
+    item_source_url = task.source_url or ""
+    normalized_url = task.source_url or ""
 
     def _spawn_bg(coro: Coroutine[Any, Any, Any]) -> None:
         bg: asyncio.Task[Any] = asyncio.create_task(coro)
@@ -127,6 +130,20 @@ async def process_media_task(
         if records_purged:
             return
         records_purged = True
+        bypass_url = next(
+            (
+                u
+                for u in (normalized_url, item_source_url, task.source_url)
+                if is_cache_bypass_url(u)
+            ),
+            None,
+        )
+        cache_source_url = (
+            bypass_url or normalized_url or item_source_url or task.source_url or None
+        )
+        preserve_media_cache = bool(
+            getattr(delivery_router, "_enable_cache_persistence", False)
+        ) and not is_cache_bypass_url(cache_source_url)
         if not task.direct_mode:
             t_purge_db = time.perf_counter()
             purge_db = getattr(job_repo, "purge_job", None)
@@ -135,7 +152,7 @@ async def process_media_task(
                     res = purge_db(job_id=job_uuid)
                     if inspect.isawaitable(res):
                         await res
-            if cache_repo is not None and job_url_hash is not None:
+            if not preserve_media_cache and cache_repo is not None and job_url_hash is not None:
                 purge_cache_fn = getattr(cache_repo, "purge_by_url_hash", None)
                 if callable(purge_cache_fn):
                     with contextlib.suppress(Exception):
@@ -148,7 +165,7 @@ async def process_media_task(
             with contextlib.suppress(Exception):
                 res = purge_redis(
                     job_id=task.job_id,
-                    url_hash=job_url_hash,
+                    url_hash=None if preserve_media_cache else job_url_hash,
                     format_signatures=tuple(purged_signatures),
                     keep_cancel_flag=False,
                     keep_discovery_cache=True,
@@ -216,8 +233,6 @@ async def process_media_task(
         )
 
         item_title = "Media"
-        item_source_url = task.source_url or ""
-        normalized_url = task.source_url or ""
         provider_id_hint: str | None = None
         available_formats: list[MediaFormat] = []
         selected_fmt: MediaFormat | None = None
@@ -330,6 +345,18 @@ async def process_media_task(
                     autodelete_tasks.add(t)
                     t.add_done_callback(autodelete_tasks.discard)
 
+        bypass_source_url = next(
+            (
+                u
+                for u in (normalized_url, item_source_url, task.source_url)
+                if is_cache_bypass_url(u)
+            ),
+            None,
+        )
+        cache_source_url = (
+            bypass_source_url or normalized_url or item_source_url or task.source_url or None
+        )
+
         async def _try_deliver_cached_with_companion(fmt: MediaFormat) -> bool:
             if not job_url_hash:
                 return False
@@ -339,6 +366,7 @@ async def process_media_task(
                 url_hash=job_url_hash,
                 format_signature=fmt.format_signature,
                 caption=caption,
+                source_url=cache_source_url,
             )
             if cached_res is None:
                 return False
@@ -353,6 +381,7 @@ async def process_media_task(
                     url_hash=job_url_hash,
                     format_signature="mp3_audio",
                     caption=audio_caption,
+                    source_url=cache_source_url,
                 )
                 if cached_audio is None:
                     cached_audio = await delivery_router.try_deliver_cached(
@@ -360,6 +389,7 @@ async def process_media_task(
                         url_hash=job_url_hash,
                         format_signature="m4a_audio",
                         caption=audio_caption,
+                        source_url=cache_source_url,
                     )
                 if cached_audio is not None:
                     delivered_msg_ids.extend(cached_audio.delivered_message_ids)
@@ -677,6 +707,7 @@ async def process_media_task(
                 "output": processed,
                 "caption": caption,
                 "mtproto_progress_cb": _mtproto_progress,
+                "source_url": cache_source_url,
             }
             if post_reply_markup is not None:
                 deliver_kwargs["reply_markup"] = post_reply_markup
@@ -732,6 +763,7 @@ async def process_media_task(
                             format_signature=comp_sig,
                             output=audio_out,
                             caption=audio_caption,
+                            source_url=cache_source_url,
                         )
                         upload_ms += (time.perf_counter() - t_comp_up) * 1000.0
                         delivered_msg_ids.extend(audio_res.delivered_message_ids)
@@ -840,15 +872,16 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
             session_name=settings.mtproto_session_name,
         )
 
+    media_cache = TwoTierMediaCache(redis_client=redis_client, repo=cache_repo)
     delivery_router = HybridDeliveryRouter(
         transport=AiogramDeliveryTransport(
             bot, upload_timeout_seconds=settings.bot_api_upload_timeout_seconds
         ),
-        cache=None,
+        cache=media_cache,
         mtproto=mtproto,
         bot_api_max_bytes=settings.bot_api_max_bytes,
         max_file_size_bytes=settings.max_file_size_bytes,
-        enable_cache_persistence=False,
+        enable_cache_persistence=True,
     )
     registry = ProviderRegistry(
         [

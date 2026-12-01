@@ -5,6 +5,7 @@ Strictly decoupled from aiogram via the DeliveryTransport protocol.
 
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 from core.cache.media_cache import CachedMediaEntry, TwoTierMediaCache
 from core.contracts.media import ProcessedOutput
@@ -13,6 +14,30 @@ from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.logging import get_logger
 
 logger = get_logger("core.delivery.router")
+
+_CACHE_BYPASS_DOMAINS = (
+    "instagram.com",
+    "instagr.am",
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "pinterest.com",
+    "pin.it",
+)
+
+
+def is_cache_bypass_url(url: str | None) -> bool:
+    """Return True for volatile-CDN platforms where media_cache must be bypassed."""
+    if not url or not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned:
+        return False
+    parsed = urlparse(cleaned if "://" in cleaned else f"https://{cleaned}")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == domain or host.endswith(f".{domain}") for domain in _CACHE_BYPASS_DOMAINS)
 
 
 class StaleFileIdError(Exception):
@@ -82,9 +107,14 @@ class HybridDeliveryRouter:
         format_signature: str,
         caption: str | None = None,
         reply_markup: Any | None = None,
+        source_url: str | None = None,
     ) -> DeliveryResult | None:
-        """Attempt cache delivery only when persistence is explicitly enabled."""
-        if not self._enable_cache_persistence or self._cache is None:
+        """Attempt cache delivery unless persistence is off or domain bypass applies."""
+        if (
+            not self._enable_cache_persistence
+            or self._cache is None
+            or is_cache_bypass_url(source_url)
+        ):
             return None
 
         cached = await self._cache.get(url_hash=url_hash, format_signature=format_signature)
@@ -127,6 +157,7 @@ class HybridDeliveryRouter:
         caption: str | None = None,
         mtproto_progress_cb: MTProtoProgressCallback | None = None,
         reply_markup: Any | None = None,
+        source_url: str | None = None,
     ) -> DeliveryResult:
         """Deliver a processed file via Bot API (<50MB) or Bot-Token MTProto (50MB-2GB)."""
         paths_to_check = [output.file_path, *output.extra_file_paths]
@@ -152,7 +183,13 @@ class HybridDeliveryRouter:
             )
             pop_ids = getattr(self._transport, "pop_last_message_ids", None)
             msg_ids = tuple(pop_ids()) if callable(pop_ids) else ()
-            if self._enable_cache_persistence and self._cache is not None and file_id and unique_id:
+            if (
+                self._enable_cache_persistence
+                and self._cache is not None
+                and not is_cache_bypass_url(source_url)
+                and file_id
+                and unique_id
+            ):
                 await self._cache.put(
                     url_hash=url_hash,
                     format_signature=format_signature,

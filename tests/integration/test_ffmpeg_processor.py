@@ -223,3 +223,75 @@ async def test_ffmpeg_webp_image_normalizes_to_jpg_and_rejects_html(tmp_path: Pa
         with pytest.raises(MediaSaveoError) as exc_info:
             await processor.process(req, bad_html, ws)
         assert exc_info.value.code == ErrorCode.PROCESSING_FAILED
+
+
+def test_build_ffmpeg_command_video_mp4_prefers_copy_and_ultrafast_fallback(
+    tmp_path: Path,
+) -> None:
+    processor = FFmpegProcessor()
+    in_path = tmp_path / "input.mkv"
+    out_path = tmp_path / "output.mp4"
+
+    # 1. Native MP4 streams -> full stream copy
+    native_probe = MediaProbeResult(
+        duration_seconds=30,
+        width=1920,
+        height=1080,
+        video_codec="h264",
+        audio_codec="aac",
+        format_name="mov,mp4,m4a",
+    )
+    cmd_native, fast_native = processor.build_ffmpeg_command(
+        input_path=in_path,
+        output_path=out_path,
+        output_kind=OutputKind.VIDEO_MP4,
+        probe=native_probe,
+    )
+    assert fast_native is True
+    assert "-c" in cmd_native and "copy" in cmd_native
+    assert "+faststart" in cmd_native
+
+    # 2. H264/AVC1 video with Opus audio -> copy video stream, transcode audio only
+    h264_opus_probe = MediaProbeResult(
+        duration_seconds=30,
+        width=1920,
+        height=1080,
+        video_codec="avc1",
+        audio_codec="opus",
+        format_name="mp4",
+    )
+    cmd_vcopy, fast_vcopy = processor.build_ffmpeg_command(
+        input_path=in_path,
+        output_path=out_path,
+        output_kind=OutputKind.VIDEO_MP4,
+        probe=h264_opus_probe,
+    )
+    assert fast_vcopy is False
+    assert "-c:v" in cmd_vcopy and cmd_vcopy[cmd_vcopy.index("-c:v") + 1] == "copy"
+    assert "-c:a" in cmd_vcopy and cmd_vcopy[cmd_vcopy.index("-c:a") + 1] == "aac"
+    assert "-b:a" in cmd_vcopy and cmd_vcopy[cmd_vcopy.index("-b:a") + 1] == "128k"
+    assert "+faststart" in cmd_vcopy
+    assert "libx264" not in cmd_vcopy
+
+    # 3. Non-H264 codec (e.g. VP9) -> libx264 ultrafast crf 25 fallback
+    vp9_probe = MediaProbeResult(
+        duration_seconds=30,
+        width=1280,
+        height=720,
+        video_codec="vp9",
+        audio_codec="opus",
+        format_name="webm",
+    )
+    cmd_reencode, fast_reencode = processor.build_ffmpeg_command(
+        input_path=in_path,
+        output_path=out_path,
+        output_kind=OutputKind.VIDEO_MP4,
+        probe=vp9_probe,
+    )
+    assert fast_reencode is False
+    assert cmd_reencode[cmd_reencode.index("-c:v") + 1] == "libx264"
+    assert cmd_reencode[cmd_reencode.index("-preset") + 1] == "ultrafast"
+    assert cmd_reencode[cmd_reencode.index("-crf") + 1] == "25"
+    assert cmd_reencode[cmd_reencode.index("-c:a") + 1] == "aac"
+    assert cmd_reencode[cmd_reencode.index("-b:a") + 1] == "128k"
+    assert "+faststart" in cmd_reencode
