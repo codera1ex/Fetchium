@@ -56,6 +56,7 @@ from core.providers.ytdlp_adapter import (
     DEFAULT_DIRECT_720P_FORMAT_SELECTOR,
     DEFAULT_HD_FORMAT_SELECTOR,
     YtDlpAdapter,
+    log_ytdlp_js_startup_status,
 )
 from core.queue.job_queue import (
     DEFAULT_STALE_MAX_AGE_SECONDS,
@@ -890,6 +891,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
     settings = get_settings()
     configure_logging(log_level=settings.log_level, log_format=settings.log_format)
     log_cookies_startup_status(settings.operator_cookies_path, service_name="processing_worker")
+    log_ytdlp_js_startup_status(service_name="processing_worker")
 
     engine = await create_warm_engine_from_settings(settings)
     session_factory = create_session_factory(engine)

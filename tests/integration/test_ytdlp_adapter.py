@@ -12,8 +12,13 @@ from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.ytdlp_adapter import (
     YtDlpAdapter,
     _classify_ytdlp_error,
+    _YtdlpCallLogger,
+    analyze_ytdlp_diagnostics,
+    clear_ytdlp_js_diagnostic_cache,
+    inspect_ytdlp_js_capabilities,
     is_cloudflare_or_bot_403_error,
     is_youtube_bot_check_error,
+    log_ytdlp_js_startup_status,
     resolve_impersonate_target,
 )
 
@@ -362,3 +367,210 @@ async def test_ytdlp_youtube_bot_check_client_fallback_and_guidance(
     assert bot_events[0]["cookies_status"] == "expired"
     assert all("SECRET_EXPIRED_VAL" not in str(fields) for _, fields in warn_logs)
     clear_cookies_warning_cache()
+
+
+def test_ytdlp_js_runtime_and_ejs_capabilities_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_ytdlp_js_diagnostic_cache()
+    warn_logs: list[tuple[str, dict[str, Any]]] = []
+    info_logs: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "core.providers.ytdlp_adapter.logger.warning",
+        lambda event, **kw: warn_logs.append((event, kw)),
+    )
+    monkeypatch.setattr(
+        "core.providers.ytdlp_adapter.logger.info",
+        lambda event, **kw: info_logs.append((event, kw)),
+    )
+
+    # 1. No JS runtime & no yt_dlp_ejs -> startup warning, no js_runtimes/remote_components
+    monkeypatch.setattr("core.providers.ytdlp_adapter.shutil.which", lambda _name: None)
+    monkeypatch.setattr("core.providers.ytdlp_adapter.importlib.util.find_spec", lambda _name: None)
+    caps_none = log_ytdlp_js_startup_status(service_name="test_svc")
+    assert caps_none.js_runtimes == ()
+    assert caps_none.has_ejs_package is False
+    assert any(event == "ytdlp_js_solver_unavailable" for event, _ in warn_logs)
+
+    adapter = YtDlpAdapter()
+    opts_none = adapter._base_ydl_opts()
+    assert "js_runtimes" not in opts_none
+    assert "remote_components" not in opts_none
+
+    # 2. Node installed without yt_dlp_ejs -> sets js_runtimes={"node": {}} & remote ejs:github
+    monkeypatch.setattr(
+        "core.providers.ytdlp_adapter.shutil.which",
+        lambda name: "/usr/bin/node" if name == "node" else None,
+    )
+    caps_node = log_ytdlp_js_startup_status(service_name="test_svc")
+    assert caps_node.js_runtimes == ("node",)
+    assert caps_node.remote_components == ("ejs:github",)
+    assert any(event == "ytdlp_ejs_package_missing" for event, _ in warn_logs)
+    opts_node = adapter._base_ydl_opts()
+    assert opts_node["js_runtimes"] == {"node": {}}
+    assert opts_node["remote_components"] == ["ejs:github"]
+
+    # 3. Both deno + yt_dlp_ejs present -> ready info log, no remote_components needed
+    monkeypatch.setattr(
+        "core.providers.ytdlp_adapter.shutil.which",
+        lambda name: "/usr/bin/deno" if name in {"deno", "node"} else None,
+    )
+    monkeypatch.setattr(
+        "core.providers.ytdlp_adapter.importlib.util.find_spec",
+        lambda name: object() if name == "yt_dlp_ejs" else None,
+    )
+    caps_ready = inspect_ytdlp_js_capabilities()
+    assert caps_ready.js_runtimes == ("deno", "node")
+    assert caps_ready.has_ejs_package is True
+    assert caps_ready.remote_components == ()
+    log_ytdlp_js_startup_status(service_name="test_svc")
+    assert any(event == "ytdlp_js_solver_ready" for event, _ in info_logs)
+    opts_ready = adapter._base_ydl_opts()
+    assert opts_ready["js_runtimes"] == {"deno": {}, "node": {}}
+    assert "remote_components" not in opts_ready
+
+    # 4. Call logger scrubs URL query secrets cleanly
+    call_logger = _YtdlpCallLogger()
+    call_logger.warning("n challenge solving failed for https://example.com/watch?n=secret&pot=tok")
+    assert "secret" not in call_logger.warnings[0]
+    assert "tok" not in call_logger.warnings[0]
+    clear_ytdlp_js_diagnostic_cache()
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_youtube_n_challenge_sabr_and_storyboard_only_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("core.providers.ytdlp_adapter.validate_url", AsyncMock(return_value=None))
+    monkeypatch.setattr("core.providers.ytdlp_adapter.shutil.which", lambda _name: None)
+    monkeypatch.setattr("core.providers.ytdlp_adapter.importlib.util.find_spec", lambda _name: None)
+
+    n_warn = (
+        "[youtube] kba70yIngds: n challenge solving failed: Some formats may be missing. "
+        "Ensure you have a supported JavaScript runtime and challenge solver script "
+        "distribution installed."
+    )
+    sabr_warn = (
+        "[youtube] Some web_embedded client https formats have been skipped as they are "
+        "missing a URL. YouTube may have enabled the SABR-only streaming experiment for "
+        "your account."
+    )
+    images_warn = "Only images are available for download. Use --list-formats to see them"
+    diag = analyze_ytdlp_diagnostics([n_warn, sabr_warn, images_warn])
+    assert diag.n_challenge_failed is True
+    assert diag.sabr_only is True
+    assert diag.images_only is True
+
+    warn_logs: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "core.providers.ytdlp_adapter.logger.warning",
+        lambda event, **kw: warn_logs.append((event, kw)),
+    )
+
+    storyboard_info: dict[str, Any] = {
+        "id": "kba70yIngds",
+        "title": "Sample Track",
+        "webpage_url": "https://www.youtube.com/watch?v=kba70yIngds",
+        "formats": [
+            {
+                "format_id": f"sb{idx}",
+                "ext": "mhtml",
+                "protocol": "mhtml",
+                "vcodec": "none",
+                "acodec": "none",
+            }
+            for idx in range(4)
+        ],
+    }
+
+    # 1. Discovery with storyboard-only + n-challenge logs diagnostics & retries fallback client
+    discover_attempts: list[dict[str, Any]] = []
+
+    def fake_extract_still_sb(
+        _self: YtDlpAdapter, _url: str, opts: dict[str, Any]
+    ) -> dict[str, Any]:
+        discover_attempts.append(dict(opts))
+        opts["logger"].warning(n_warn)
+        opts["logger"].warning(sabr_warn)
+        opts["logger"].warning(images_warn)
+        return storyboard_info
+
+    monkeypatch.setattr(YtDlpAdapter, "_extract_info_sync", fake_extract_still_sb)
+    adapter = YtDlpAdapter()
+    with pytest.raises(MediaSaveoError) as disc_err:
+        await adapter.discover("https://www.youtube.com/watch?v=kba70yIngds")
+    assert disc_err.value.code == ErrorCode.FORMAT_UNAVAILABLE
+    assert len(discover_attempts) == 2
+    assert "javascript challenge" in disc_err.value.user_message.lower()
+    assert "--list-formats" not in disc_err.value.user_message
+    diag_events = [
+        fields for event, fields in warn_logs if event == "ytdlp_youtube_extraction_diagnostics"
+    ]
+    assert diag_events
+    assert diag_events[0]["n_challenge_failed"] is True
+    assert diag_events[0]["sabr_only"] is True
+    assert diag_events[0]["images_only"] is True
+    assert diag_events[0]["storyboard_only"] is True
+
+    # 2. Discovery recovers when fallback client returns playable video stream
+    discover_attempts.clear()
+
+    def fake_extract_recovers(
+        _self: YtDlpAdapter, _url: str, opts: dict[str, Any]
+    ) -> dict[str, Any]:
+        discover_attempts.append(dict(opts))
+        if len(discover_attempts) == 1:
+            opts["logger"].warning(sabr_warn)
+            return storyboard_info
+        return {
+            "id": "kba70yIngds",
+            "title": "Sample Track",
+            "webpage_url": "https://www.youtube.com/watch?v=kba70yIngds",
+            "formats": [
+                {
+                    "format_id": "18",
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "height": 360,
+                    "protocol": "https",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(YtDlpAdapter, "_extract_info_sync", fake_extract_recovers)
+    recovered_disc = await adapter.discover("https://www.youtube.com/watch?v=kba70yIngds")
+    assert len(discover_attempts) == 2
+    assert any(f.format_signature == "mp4_360p" for f in recovered_disc.items[0].formats)
+
+    # 3. Download emitting SABR / Only images warnings maps cleanly to FORMAT_UNAVAILABLE
+    warn_logs.clear()
+
+    def fake_download_sabr_fail(_self: YtDlpAdapter, _url: str, opts: dict[str, Any]) -> Path:
+        opts["logger"].warning(sabr_warn)
+        opts["logger"].warning(images_warn)
+        raise yt_dlp.utils.DownloadError(
+            "ERROR: Requested format is not available. "
+            "Use --list-formats for a list of available formats"
+        )
+
+    monkeypatch.setattr(YtDlpAdapter, "_download_sync", fake_download_sabr_fail)
+    req = ProcessingRequest(
+        job_id="job-yt-sabr",
+        provider_id="ytdlp",
+        source_url="https://www.youtube.com/watch?v=kba70yIngds",
+        selected_format=MediaFormat(
+            format_id="bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best",
+            format_signature="mp4_720p",
+            label="720p MP4",
+            ext="mp4",
+            output_kind=OutputKind.VIDEO_MP4,
+        ),
+    )
+    with pytest.raises(MediaSaveoError) as dl_err:
+        await adapter.download(req, tmp_path)
+    assert dl_err.value.code == ErrorCode.FORMAT_UNAVAILABLE
+    assert "storyboard" in dl_err.value.user_message.lower()
+    assert "--list-formats" not in dl_err.value.user_message
+    assert any(event == "ytdlp_youtube_extraction_diagnostics" for event, _ in warn_logs)

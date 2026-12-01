@@ -19,7 +19,7 @@ from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
 from core.providers.webpage_fallback import close_shared_http_client, set_redirect_cache_redis
-from core.providers.ytdlp_adapter import YtDlpAdapter
+from core.providers.ytdlp_adapter import YtDlpAdapter, log_ytdlp_js_startup_status
 from core.queue.job_queue import (
     DEFAULT_STALE_MAX_AGE_SECONDS,
     DiscoveryTask,
@@ -214,6 +214,7 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
     settings = get_settings()
     configure_logging(log_level=settings.log_level, log_format=settings.log_format)
     log_cookies_startup_status(settings.operator_cookies_path, service_name="discovery_worker")
+    log_ytdlp_js_startup_status(service_name="discovery_worker")
 
     engine = await create_warm_engine_from_settings(settings)
     session_factory = create_session_factory(engine)

@@ -1,10 +1,34 @@
 """Format deduplication, human-friendly labeling, and auto-fallback (SMART-06)."""
 
+from collections.abc import Sequence
 from typing import Any
 
 from core.contracts.media import MediaFormat, OutputKind
 
 _STANDARD_HEIGHTS = (2160, 1440, 1080, 720, 480, 360, 240)
+
+
+def is_storyboard_format(fmt: dict[str, Any]) -> bool:
+    """Return True when a yt-dlp format entry is an mhtml/storyboard image track."""
+    ext = str(fmt.get("ext") or "").strip().lower()
+    protocol = str(fmt.get("protocol") or "").strip().lower()
+    fmt_id = str(fmt.get("format_id") or "").strip().lower()
+    note = str(fmt.get("format_note") or "").strip().lower()
+    vcodec = str(fmt.get("vcodec") or "none").strip().lower()
+    acodec = str(fmt.get("acodec") or "none").strip().lower()
+    if ext == "mhtml" or protocol == "mhtml" or note == "storyboard":
+        return True
+    return fmt_id.startswith("sb") and vcodec == "none" and acodec == "none"
+
+
+def is_storyboard_only_formats(raw_formats: Sequence[dict[str, Any]]) -> bool:
+    """Return True when raw_formats is non-empty and contains only storyboard/mhtml tracks."""
+    valid = [
+        fmt
+        for fmt in raw_formats
+        if isinstance(fmt, dict) and str(fmt.get("format_id") or "").strip()
+    ]
+    return bool(valid) and all(is_storyboard_format(fmt) for fmt in valid)
 
 
 def _human_size(num_bytes: int | None) -> str:
@@ -68,7 +92,7 @@ def normalize_ytdlp_formats(
 
     for fmt in raw_formats:
         fmt_id = str(fmt.get("format_id") or "").strip()
-        if not fmt_id:
+        if not fmt_id or is_storyboard_format(fmt):
             continue
 
         vcodec = str(fmt.get("vcodec") or "none").lower()
@@ -138,6 +162,9 @@ def normalize_ytdlp_formats(
                 direct_url=direct_url,
             )
         )
+
+    if best_by_height == {} and best_audio is None and is_storyboard_only_formats(raw_formats):
+        return []
 
     audio_size = _estimate_bytes(best_audio, duration_seconds) if best_audio else None
     audio_fmt_id = str(best_audio["format_id"]) if best_audio else "bestaudio/best"

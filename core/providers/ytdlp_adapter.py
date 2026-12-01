@@ -3,8 +3,11 @@
 import asyncio
 import contextlib
 import importlib.util
+import re
 import shutil
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +23,10 @@ from core.contracts.media import (
 from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.logging import get_logger
 from core.providers.base import BaseProviderAdapter, ProgressCallback
-from core.providers.format_normalizer import normalize_ytdlp_formats
+from core.providers.format_normalizer import (
+    is_storyboard_only_formats,
+    normalize_ytdlp_formats,
+)
 from core.providers.webpage_fallback import (
     DEFAULT_BROWSER_USER_AGENT,
     build_request_headers,
@@ -118,6 +124,169 @@ _TRANSIENT_RANGE_CONN_MARKERS = (
     "timeout",
     "aria2c",
 )
+
+
+_JS_RUNTIME_BINARIES: tuple[tuple[str, str], ...] = (
+    ("deno", "deno"),
+    ("node", "node"),
+    ("bun", "bun"),
+    ("qjs", "quickjs"),
+)
+_LOGGED_JS_STARTUP_STATES: set[str] = set()
+_SCRUB_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s\"']+")
+
+_N_CHALLENGE_MARKERS = (
+    "n challenge solving failed",
+    "n challenge",
+    "challenge solver script",
+    "supported javascript runtime",
+    "remote component challenge solver",
+)
+_SABR_MARKERS = (
+    "sabr-only streaming",
+    "forcing sabr streaming",
+)
+
+
+def clear_ytdlp_js_diagnostic_cache() -> None:
+    """Reset deduplicated yt-dlp JS runtime startup diagnostics (for isolated tests)."""
+    _LOGGED_JS_STARTUP_STATES.clear()
+
+
+@dataclass(frozen=True, slots=True)
+class YtdlpJsCapabilities:
+    """Detected host JavaScript runtimes and yt-dlp EJS challenge solver availability."""
+
+    js_runtimes: tuple[str, ...]
+    has_ejs_package: bool
+    remote_components: tuple[str, ...]
+
+    @property
+    def can_solve_challenges(self) -> bool:
+        return bool(self.js_runtimes) and (self.has_ejs_package or bool(self.remote_components))
+
+
+def inspect_ytdlp_js_capabilities() -> YtdlpJsCapabilities:
+    """Inspect installed JS runtimes (deno/node/bun/quickjs) and yt_dlp_ejs availability."""
+    found: list[str] = []
+    for binary_name, runtime_key in _JS_RUNTIME_BINARIES:
+        if shutil.which(binary_name) is not None and runtime_key not in found:
+            found.append(runtime_key)
+    has_ejs = importlib.util.find_spec("yt_dlp_ejs") is not None
+    remote_components: tuple[str, ...] = ("ejs:github",) if (found and not has_ejs) else ()
+    return YtdlpJsCapabilities(
+        js_runtimes=tuple(found),
+        has_ejs_package=has_ejs,
+        remote_components=remote_components,
+    )
+
+
+def log_ytdlp_js_startup_status(*, service_name: str = "worker") -> YtdlpJsCapabilities:
+    """Emit a once-per-process diagnostic summarizing yt-dlp JS runtime & EJS solver health."""
+    caps = inspect_ytdlp_js_capabilities()
+    if not caps.js_runtimes:
+        key = f"{service_name}:no_js_runtime:{caps.has_ejs_package}"
+        if key not in _LOGGED_JS_STARTUP_STATES:
+            _LOGGED_JS_STARTUP_STATES.add(key)
+            logger.warning(
+                "ytdlp_js_solver_unavailable",
+                service=service_name,
+                js_runtimes=[],
+                has_ejs_package=caps.has_ejs_package,
+                hint=(
+                    "Install Deno or Node.js (>=22) and yt-dlp[default] (yt-dlp-ejs) so "
+                    "YouTube n-challenge solving does not fall back to storyboard-only responses."
+                ),
+            )
+    elif not caps.has_ejs_package:
+        key = f"{service_name}:missing_ejs:{','.join(caps.js_runtimes)}"
+        if key not in _LOGGED_JS_STARTUP_STATES:
+            _LOGGED_JS_STARTUP_STATES.add(key)
+            logger.warning(
+                "ytdlp_ejs_package_missing",
+                service=service_name,
+                js_runtimes=list(caps.js_runtimes),
+                has_ejs_package=False,
+                remote_components=list(caps.remote_components),
+                hint=(
+                    "Using remote EJS fallback because yt-dlp-ejs is not installed; "
+                    "install yt-dlp[default] to bundle the YouTube JS challenge solver locally."
+                ),
+            )
+    else:
+        key = f"{service_name}:ready:{','.join(caps.js_runtimes)}"
+        if key not in _LOGGED_JS_STARTUP_STATES:
+            _LOGGED_JS_STARTUP_STATES.add(key)
+            logger.info(
+                "ytdlp_js_solver_ready",
+                service=service_name,
+                js_runtimes=list(caps.js_runtimes),
+                has_ejs_package=True,
+            )
+    return caps
+
+
+@dataclass(frozen=True, slots=True)
+class YtdlpDiagnosticSignals:
+    """Structured diagnostic flags extracted from yt-dlp warnings, errors, and formats."""
+
+    n_challenge_failed: bool = False
+    sabr_only: bool = False
+    images_only: bool = False
+    storyboard_only: bool = False
+
+    @property
+    def has_extraction_issue(self) -> bool:
+        return self.n_challenge_failed or self.sabr_only or self.images_only or self.storyboard_only
+
+
+class _YtdlpCallLogger:
+    """Per-invocation silent yt-dlp logger capturing sanitized warnings and errors."""
+
+    def __init__(self, *, max_entries: int = 30) -> None:
+        self._max_entries = max_entries
+        self.warnings: list[str] = []
+        self.errors: list[str] = []
+
+    @staticmethod
+    def _scrub(message: Any) -> str:
+        text = _SCRUB_QUERY_RE.sub(r"\1?...", str(message or "").strip())
+        return text[:400]
+
+    def debug(self, _message: Any) -> None:
+        return None
+
+    def warning(self, message: Any) -> None:
+        if len(self.warnings) < self._max_entries:
+            self.warnings.append(self._scrub(message))
+
+    def error(self, message: Any) -> None:
+        if len(self.errors) < self._max_entries:
+            self.errors.append(self._scrub(message))
+
+
+def analyze_ytdlp_diagnostics(
+    warnings: Sequence[str],
+    errors: Sequence[str] = (),
+    *,
+    formats: Sequence[dict[str, Any]] | None = None,
+) -> YtdlpDiagnosticSignals:
+    """Classify yt-dlp JS challenge, SABR streaming, and storyboard/images-only signals."""
+    combined = "\n".join([*warnings, *errors]).lower()
+    n_challenge_failed = any(marker in combined for marker in _N_CHALLENGE_MARKERS) or (
+        "js challenges" in combined and ("skipped" in combined or "failed" in combined)
+    )
+    sabr_only = any(marker in combined for marker in _SABR_MARKERS) or (
+        "sabr" in combined and "missing a url" in combined
+    )
+    storyboard_only = formats is not None and bool(formats) and is_storyboard_only_formats(formats)
+    images_only = storyboard_only or ("only images are available" in combined)
+    return YtdlpDiagnosticSignals(
+        n_challenge_failed=n_challenge_failed,
+        sabr_only=sabr_only,
+        images_only=images_only,
+        storyboard_only=storyboard_only,
+    )
 
 
 def resolve_external_downloader(preference: str | None) -> str | None:
@@ -304,8 +473,10 @@ def _classify_ytdlp_error(
     cloudflare_challenged: bool = False,
     cookies_configured: bool = False,
     cookies_status: str | None = None,
+    diagnostics: YtdlpDiagnosticSignals | None = None,
 ) -> MediaSaveoError:
     msg = str(exc).lower()
+    diag = diagnostics or analyze_ytdlp_diagnostics((), (str(exc),))
     if is_youtube_bot_check_error(exc):
         if cookies_configured:
             user_msg = (
@@ -371,9 +542,35 @@ def _classify_ytdlp_error(
         return MediaSaveoError(ErrorCode.JOB_TIMEOUT, str(exc))
     if (
         "requested format is not available" in msg
+        or "format is not available" in msg
         or "no video formats found" in msg
         or "no video could be found" in msg
+        or "only images are available" in msg
+        or diag.n_challenge_failed
+        or diag.sabr_only
+        or diag.images_only
     ):
+        if diag.n_challenge_failed:
+            fmt_user_msg = (
+                "YouTube stream extraction failed because the server JavaScript challenge solver "
+                "could not unlock playable video or audio streams. Please try again later."
+            )
+            return MediaSaveoError(
+                ErrorCode.FORMAT_UNAVAILABLE,
+                str(exc),
+                user_message=fmt_user_msg,
+            )
+        if diag.sabr_only or diag.images_only or diag.storyboard_only:
+            fmt_user_msg = (
+                "No downloadable video or audio streams were returned for this video "
+                "(only storyboard previews or SABR-restricted streams were available for this "
+                "session/IP). Please try another link or try again later."
+            )
+            return MediaSaveoError(
+                ErrorCode.FORMAT_UNAVAILABLE,
+                str(exc),
+                user_message=fmt_user_msg,
+            )
         return MediaSaveoError(ErrorCode.FORMAT_UNAVAILABLE, str(exc))
     return MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, str(exc))
 
@@ -446,11 +643,58 @@ class YtDlpAdapter(BaseProviderAdapter):
         self._last_cookies_status = "active" if cookies_file is not None else cookies_health.status
         if cookies_file is not None:
             opts["cookiefile"] = str(cookies_file)
+        js_caps = inspect_ytdlp_js_capabilities()
+        if js_caps.js_runtimes:
+            opts["js_runtimes"] = {rt: {} for rt in js_caps.js_runtimes}
+        if js_caps.remote_components:
+            opts["remote_components"] = list(js_caps.remote_components)
         if self._operator_po_token is not None:
             opts["extractor_args"] = {
                 "youtube": {"po_token": [_format_po_token_arg(self._operator_po_token)]}
             }
         return opts
+
+    def _log_extraction_diagnostics(
+        self,
+        *,
+        stage: str,
+        diagnostics: YtdlpDiagnosticSignals,
+        cookies_configured: bool,
+        cookies_status: str,
+        job_id: str | None = None,
+    ) -> None:
+        """Emit structured diagnostics for JS n-challenge, SABR, or storyboard-only responses."""
+        if not diagnostics.has_extraction_issue:
+            return
+        js_caps = inspect_ytdlp_js_capabilities()
+        extra: dict[str, object] = {"job_id": job_id} if job_id is not None else {}
+        if diagnostics.n_challenge_failed:
+            hint = (
+                "Install Node.js (>=22) or Deno and yt-dlp[default] (yt-dlp-ejs) so YouTube "
+                "n-challenge JS decoding succeeds cleanly."
+            )
+        elif diagnostics.sabr_only or diagnostics.images_only or diagnostics.storyboard_only:
+            hint = (
+                "YouTube returned SABR-restricted or storyboard-only formats for this session/IP; "
+                "ensure JS runtime/yt-dlp-ejs and fresh OPERATOR_COOKIES_PATH or OPERATOR_PO_TOKEN."
+            )
+        else:
+            hint = "Check JS runtime and operator YouTube configuration."
+        logger.warning(
+            "ytdlp_youtube_extraction_diagnostics",
+            stage=stage,
+            n_challenge_failed=diagnostics.n_challenge_failed,
+            sabr_only=diagnostics.sabr_only,
+            images_only=diagnostics.images_only,
+            storyboard_only=diagnostics.storyboard_only,
+            js_runtimes=list(js_caps.js_runtimes),
+            has_ejs_package=js_caps.has_ejs_package,
+            cookies_configured=cookies_configured,
+            cookies_status=cookies_status,
+            has_po_token=self._operator_po_token is not None,
+            hint=hint,
+            **extra,
+        )
 
     def _extract_info_sync(self, url: str, opts: dict[str, Any]) -> dict[str, Any]:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -522,6 +766,8 @@ class YtDlpAdapter(BaseProviderAdapter):
             )
 
         opts = self._base_ydl_opts()
+        ydl_logger = _YtdlpCallLogger()
+        opts["logger"] = ydl_logger
         opts["http_headers"] = build_request_headers(target_url)
         opts.update(
             {
@@ -535,21 +781,100 @@ class YtDlpAdapter(BaseProviderAdapter):
             }
         )
 
+        cookies_active = "cookiefile" in opts
+        cookies_status = "active" if cookies_active else self._last_cookies_status
+        is_yt = is_youtube_url(target_url) or is_youtube_url(url)
+
         info: dict[str, Any] = {}
+        diagnostics = YtdlpDiagnosticSignals()
         t_extract = time.perf_counter()
         try:
             info = await asyncio.wait_for(
                 asyncio.to_thread(self._extract_info_sync, target_url, opts),
                 timeout=self._discover_timeout,
             )
+            raw_formats = (
+                info.get("formats")
+                if isinstance(info, dict) and isinstance(info.get("formats"), list)
+                else []
+            )
+            diagnostics = analyze_ytdlp_diagnostics(
+                ydl_logger.warnings,
+                ydl_logger.errors,
+                formats=raw_formats,
+            )
+            if is_yt and diagnostics.has_extraction_issue:
+                self._log_extraction_diagnostics(
+                    stage="discovery",
+                    diagnostics=diagnostics,
+                    cookies_configured=cookies_active,
+                    cookies_status=cookies_status,
+                )
+                if diagnostics.storyboard_only or diagnostics.images_only:
+                    fb_logger = _YtdlpCallLogger()
+                    yt_fallback_opts = _build_youtube_client_fallback_opts(opts)
+                    yt_fallback_opts["logger"] = fb_logger
+                    try:
+                        fb_info = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                self._extract_info_sync, target_url, yt_fallback_opts
+                            ),
+                            timeout=self._discover_timeout,
+                        )
+                        fb_raw_formats = (
+                            fb_info.get("formats")
+                            if isinstance(fb_info, dict)
+                            and isinstance(fb_info.get("formats"), list)
+                            else []
+                        )
+                        fb_diag = analyze_ytdlp_diagnostics(
+                            [*ydl_logger.warnings, *fb_logger.warnings],
+                            [*ydl_logger.errors, *fb_logger.errors],
+                            formats=fb_raw_formats,
+                        )
+                        if fb_info and not fb_diag.storyboard_only:
+                            info = fb_info
+                            diagnostics = fb_diag
+                        else:
+                            diagnostics = fb_diag
+                            raise _classify_ytdlp_error(
+                                yt_dlp.utils.DownloadError(
+                                    "ERROR: Only images are available for download"
+                                ),
+                                cookies_configured=cookies_active,
+                                cookies_status=cookies_status,
+                                diagnostics=diagnostics,
+                            )
+                    except TimeoutError as yt_to_exc:
+                        raise MediaSaveoError(
+                            ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out."
+                        ) from yt_to_exc
+                    except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as yt_exc:
+                        merged_diag = analyze_ytdlp_diagnostics(
+                            [*ydl_logger.warnings, *fb_logger.warnings],
+                            [*ydl_logger.errors, *fb_logger.errors, str(yt_exc)],
+                        )
+                        raise _classify_ytdlp_error(
+                            yt_exc,
+                            cookies_configured=cookies_active,
+                            cookies_status=cookies_status,
+                            diagnostics=merged_diag,
+                        ) from yt_exc
         except TimeoutError as exc:
             raise MediaSaveoError(ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out.") from exc
         except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as exc:
-            cookies_active = "cookiefile" in opts
-            cookies_status = "active" if cookies_active else self._last_cookies_status
-            if is_youtube_bot_check_error(exc) and (
-                is_youtube_url(target_url) or is_youtube_url(url)
-            ):
+            diagnostics = analyze_ytdlp_diagnostics(
+                ydl_logger.warnings,
+                [*ydl_logger.errors, str(exc)],
+            )
+            if is_yt and diagnostics.has_extraction_issue:
+                self._log_extraction_diagnostics(
+                    stage="discovery",
+                    diagnostics=diagnostics,
+                    cookies_configured=cookies_active,
+                    cookies_status=cookies_status,
+                )
+            if is_yt and is_youtube_bot_check_error(exc):
                 logger.warning(
                     "ytdlp_youtube_bot_check",
                     stage="discovery",
@@ -561,7 +886,9 @@ class YtDlpAdapter(BaseProviderAdapter):
                         "OPERATOR_PO_TOKEN) if YouTube datacenter bot verification persists."
                     ),
                 )
+                fb_logger = _YtdlpCallLogger()
                 yt_fallback_opts = _build_youtube_client_fallback_opts(opts)
+                yt_fallback_opts["logger"] = fb_logger
                 try:
                     info = await asyncio.wait_for(
                         asyncio.to_thread(self._extract_info_sync, target_url, yt_fallback_opts),
@@ -572,6 +899,46 @@ class YtDlpAdapter(BaseProviderAdapter):
                         ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out."
                     ) from yt_to_exc
                 except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as yt_exc:
+                    diagnostics = analyze_ytdlp_diagnostics(
+                        [*ydl_logger.warnings, *fb_logger.warnings],
+                        [*ydl_logger.errors, *fb_logger.errors, str(yt_exc)],
+                    )
+                    exc = yt_exc
+            elif is_yt and (
+                diagnostics.has_extraction_issue or _is_format_unavailable_retryable(exc)
+            ):
+                fb_logger = _YtdlpCallLogger()
+                yt_fallback_opts = _build_youtube_client_fallback_opts(opts)
+                yt_fallback_opts["logger"] = fb_logger
+                try:
+                    fb_info = await asyncio.wait_for(
+                        asyncio.to_thread(self._extract_info_sync, target_url, yt_fallback_opts),
+                        timeout=self._discover_timeout,
+                    )
+                    fb_raw_formats = (
+                        fb_info.get("formats")
+                        if isinstance(fb_info, dict) and isinstance(fb_info.get("formats"), list)
+                        else []
+                    )
+                    fb_diag = analyze_ytdlp_diagnostics(
+                        [*ydl_logger.warnings, *fb_logger.warnings],
+                        [*ydl_logger.errors, *fb_logger.errors],
+                        formats=fb_raw_formats,
+                    )
+                    if fb_info and not fb_diag.storyboard_only:
+                        info = fb_info
+                        diagnostics = fb_diag
+                    else:
+                        diagnostics = fb_diag
+                except TimeoutError as yt_to_exc:
+                    raise MediaSaveoError(
+                        ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out."
+                    ) from yt_to_exc
+                except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as yt_exc:
+                    diagnostics = analyze_ytdlp_diagnostics(
+                        [*ydl_logger.warnings, *fb_logger.warnings],
+                        [*ydl_logger.errors, *fb_logger.errors, str(yt_exc)],
+                    )
                     exc = yt_exc
 
             cloudflare_challenged = is_cloudflare_or_bot_403_error(exc)
@@ -603,6 +970,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                     cloudflare_challenged=cloudflare_challenged,
                     cookies_configured=cookies_active,
                     cookies_status=cookies_status,
+                    diagnostics=diagnostics,
                 )
                 if (is_pinterest_url(target_url) or cloudflare_challenged) and classified.code in {
                     ErrorCode.ACCESS_RESTRICTED,
@@ -861,7 +1229,10 @@ class YtDlpAdapter(BaseProviderAdapter):
         )
         is_hls_req = _is_hls_format_selector(req_fmt)
         is_pin_source = is_pinterest_url(download_url) or is_pinterest_url(request.source_url)
+        is_yt_source = is_youtube_url(download_url) or is_youtube_url(request.source_url)
         opts = self._base_ydl_opts()
+        ydl_logger = _YtdlpCallLogger()
+        opts["logger"] = ydl_logger
         opts["http_headers"] = build_request_headers(download_url)
         if is_hls_req or is_pin_source:
             opts.pop("http_chunk_size", None)
@@ -915,6 +1286,18 @@ class YtDlpAdapter(BaseProviderAdapter):
         except (TimeoutError, yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as exc:
             cookies_active = "cookiefile" in opts
             cookies_status = "active" if cookies_active else self._last_cookies_status
+            diagnostics = analyze_ytdlp_diagnostics(
+                ydl_logger.warnings,
+                [*ydl_logger.errors, str(exc)],
+            )
+            if is_yt_source and diagnostics.has_extraction_issue:
+                self._log_extraction_diagnostics(
+                    stage="download",
+                    job_id=request.job_id,
+                    diagnostics=diagnostics,
+                    cookies_configured=cookies_active,
+                    cookies_status=cookies_status,
+                )
             if isinstance(
                 exc, (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError)
             ) and is_youtube_bot_check_error(exc):
@@ -931,7 +1314,9 @@ class YtDlpAdapter(BaseProviderAdapter):
                     ),
                 )
                 _clean_partial_files(workspace_dir)
+                fb_logger = _YtdlpCallLogger()
                 yt_fallback_opts = _build_youtube_client_fallback_opts(opts)
+                yt_fallback_opts["logger"] = fb_logger
                 try:
                     downloaded_path = await _execute_attempt(yt_fallback_opts)
                     if downloaded_path.stat().st_size > request.max_file_size_bytes:
@@ -944,10 +1329,47 @@ class YtDlpAdapter(BaseProviderAdapter):
                         ErrorCode.JOB_TIMEOUT, "Media download timed out."
                     ) from yt_to_exc
                 except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as yt_dl_exc:
+                    merged_diag = analyze_ytdlp_diagnostics(
+                        [*ydl_logger.warnings, *fb_logger.warnings],
+                        [*ydl_logger.errors, *fb_logger.errors, str(yt_dl_exc)],
+                    )
                     raise _classify_ytdlp_error(
                         yt_dl_exc,
                         cookies_configured=cookies_active,
                         cookies_status=cookies_status,
+                        diagnostics=merged_diag,
+                    ) from yt_dl_exc
+
+            if (
+                is_yt_source
+                and isinstance(exc, (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError))
+                and diagnostics.has_extraction_issue
+            ):
+                _clean_partial_files(workspace_dir)
+                fb_logger = _YtdlpCallLogger()
+                yt_fallback_opts = _build_youtube_client_fallback_opts(opts)
+                yt_fallback_opts["logger"] = fb_logger
+                try:
+                    downloaded_path = await _execute_attempt(yt_fallback_opts)
+                    if downloaded_path.stat().st_size > request.max_file_size_bytes:
+                        raise MediaSaveoError(
+                            ErrorCode.FILE_TOO_LARGE, "Downloaded file exceeds max size limit."
+                        )
+                    return downloaded_path
+                except TimeoutError as yt_to_exc:
+                    raise MediaSaveoError(
+                        ErrorCode.JOB_TIMEOUT, "Media download timed out."
+                    ) from yt_to_exc
+                except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as yt_dl_exc:
+                    merged_diag = analyze_ytdlp_diagnostics(
+                        [*ydl_logger.warnings, *fb_logger.warnings],
+                        [*ydl_logger.errors, *fb_logger.errors, str(yt_dl_exc)],
+                    )
+                    raise _classify_ytdlp_error(
+                        yt_dl_exc,
+                        cookies_configured=cookies_active,
+                        cookies_status=cookies_status,
+                        diagnostics=merged_diag,
                     ) from yt_dl_exc
 
             cloudflare_challenged = isinstance(
@@ -980,6 +1402,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                             cloudflare_challenged=True,
                             cookies_configured=cookies_active,
                             cookies_status=cookies_status,
+                            diagnostics=diagnostics,
                         ) from imp_dl_exc
                 else:
                     logger.info(
@@ -1000,7 +1423,9 @@ class YtDlpAdapter(BaseProviderAdapter):
                         fallback_format=resilient_fmt,
                     )
                     _clean_partial_files(workspace_dir)
+                    fb_logger = _YtdlpCallLogger()
                     fmt_retry_opts = dict(opts)
+                    fmt_retry_opts["logger"] = fb_logger
                     fmt_retry_opts["format"] = resilient_fmt
                     fmt_retry_opts.pop("external_downloader", None)
                     fmt_retry_opts.pop("external_downloader_args", None)
@@ -1018,12 +1443,26 @@ class YtDlpAdapter(BaseProviderAdapter):
                             ErrorCode.JOB_TIMEOUT, "Media download timed out."
                         ) from fmt_to_exc
                     except yt_dlp.utils.DownloadError as fmt_dl_exc:
+                        merged_diag = analyze_ytdlp_diagnostics(
+                            [*ydl_logger.warnings, *fb_logger.warnings],
+                            [*ydl_logger.errors, *fb_logger.errors, str(fmt_dl_exc)],
+                        )
+                        if is_yt_source and merged_diag.has_extraction_issue:
+                            self._log_extraction_diagnostics(
+                                stage="download",
+                                job_id=request.job_id,
+                                diagnostics=merged_diag,
+                                cookies_configured=cookies_active,
+                                cookies_status=cookies_status,
+                            )
                         if not is_transient_range_or_conn_error(fmt_dl_exc):
                             raise _classify_ytdlp_error(
                                 fmt_dl_exc,
                                 cookies_configured=cookies_active,
                                 cookies_status=cookies_status,
+                                diagnostics=merged_diag,
                             ) from fmt_dl_exc
+                        diagnostics = merged_diag
                         exc = fmt_dl_exc
 
             if not is_transient_range_or_conn_error(exc):
@@ -1035,6 +1474,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                     exc,
                     cookies_configured=cookies_active,
                     cookies_status=cookies_status,
+                    diagnostics=diagnostics,
                 ) from exc
 
             logger.warning(

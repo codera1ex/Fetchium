@@ -25,7 +25,7 @@ from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
 from core.providers.webpage_fallback import close_shared_http_client, set_redirect_cache_redis
-from core.providers.ytdlp_adapter import YtDlpAdapter
+from core.providers.ytdlp_adapter import YtDlpAdapter, log_ytdlp_js_startup_status
 from core.queue.circuit_breaker import ProviderCircuitBreaker
 from core.queue.job_queue import PROGRESS_CHANNEL, ProgressEvent, RedisJobQueue
 from core.queue.redis_client import close_redis_client, get_redis_client_from_settings
@@ -194,6 +194,7 @@ async def run_bot() -> None:
     settings = get_settings()
     configure_logging(log_level=settings.log_level, log_format=settings.log_format)
     log_cookies_startup_status(settings.operator_cookies_path, service_name="bot")
+    log_ytdlp_js_startup_status(service_name="bot")
     logger = get_logger("bot.main")
 
     engine = await create_warm_engine_from_settings(settings)
