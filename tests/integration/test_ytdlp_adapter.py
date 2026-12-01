@@ -230,11 +230,28 @@ async def test_ytdlp_youtube_bot_check_client_fallback_and_guidance(
     err_no_cookies = _classify_ytdlp_error(unicode_bot_err, cookies_configured=False)
     assert err_no_cookies.code == ErrorCode.ACCESS_RESTRICTED
     assert "drm" not in err_no_cookies.user_message.lower()
-    assert "cookie" in err_no_cookies.user_message.lower()
+    assert "datacenter/server bot verification" in err_no_cookies.user_message.lower()
+    assert "OPERATOR_COOKIES_PATH" in err_no_cookies.user_message
+    assert "OPERATOR_PO_TOKEN" in err_no_cookies.user_message
+    assert "--cookies-from-browser" not in err_no_cookies.user_message
+    assert "use --cookies" not in err_no_cookies.user_message.lower()
 
     err_with_cookies = _classify_ytdlp_error(unicode_bot_err, cookies_configured=True)
     assert err_with_cookies.code == ErrorCode.ACCESS_RESTRICTED
     assert "drm" not in err_with_cookies.user_message.lower()
+    assert "OPERATOR_COOKIES_PATH" in err_with_cookies.user_message
+    assert "OPERATOR_PO_TOKEN" in err_with_cookies.user_message
+    assert "--cookies-from-browser" not in err_with_cookies.user_message
+
+    err_invalid_cookies = _classify_ytdlp_error(
+        unicode_bot_err,
+        cookies_configured=False,
+        cookies_status="expired",
+    )
+    assert err_invalid_cookies.code == ErrorCode.ACCESS_RESTRICTED
+    assert "expired" in err_invalid_cookies.user_message.lower()
+    assert "OPERATOR_COOKIES_PATH" in err_invalid_cookies.user_message
+    assert "--cookies-from-browser" not in err_invalid_cookies.user_message
 
     adapter = YtDlpAdapter(operator_po_token="secret_po_token_value")
     base_opts = adapter._base_ydl_opts()
@@ -318,3 +335,30 @@ async def test_ytdlp_youtube_bot_check_client_fallback_and_guidance(
         await adapter.download(req, tmp_path)
     assert yt_err.value.code == ErrorCode.ACCESS_RESTRICTED
     assert "drm" not in yt_err.value.user_message.lower()
+    assert "--cookies-from-browser" not in yt_err.value.user_message
+    assert "OPERATOR_COOKIES_PATH" in yt_err.value.user_message
+
+    # Expired cookies file is omitted cleanly and surfaced in cookies_status diagnostics
+    from core.security.cookies import clear_cookies_warning_cache
+
+    clear_cookies_warning_cache()
+    expired_cookies = tmp_path / "expired_yt.txt"
+    expired_cookies.write_text(
+        ".youtube.com\tTRUE\t/\tTRUE\t1000000000\tSID\tSECRET_EXPIRED_VAL\n",
+        encoding="utf-8",
+    )
+    warn_logs.clear()
+    adapter_expired = YtDlpAdapter(operator_cookies_path=expired_cookies)
+    expired_opts = adapter_expired._base_ydl_opts()
+    assert "cookiefile" not in expired_opts
+    with pytest.raises(MediaSaveoError) as exp_yt_err:
+        await adapter_expired.download(req, tmp_path)
+    assert exp_yt_err.value.code == ErrorCode.ACCESS_RESTRICTED
+    assert "expired" in exp_yt_err.value.user_message.lower()
+    assert "--cookies-from-browser" not in exp_yt_err.value.user_message
+    bot_events = [fields for event, fields in warn_logs if event == "ytdlp_youtube_bot_check"]
+    assert bot_events
+    assert bot_events[0]["cookies_configured"] is False
+    assert bot_events[0]["cookies_status"] == "expired"
+    assert all("SECRET_EXPIRED_VAL" not in str(fields) for _, fields in warn_logs)
+    clear_cookies_warning_cache()

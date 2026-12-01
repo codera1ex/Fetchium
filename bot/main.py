@@ -30,6 +30,7 @@ from core.queue.circuit_breaker import ProviderCircuitBreaker
 from core.queue.job_queue import PROGRESS_CHANNEL, ProgressEvent, RedisJobQueue
 from core.queue.redis_client import close_redis_client, get_redis_client_from_settings
 from core.runtime import install_shutdown_signals
+from core.security.cookies import log_cookies_startup_status
 from database.repositories.admin_repo import AdminRepository
 from database.repositories.job_repo import JobRepository
 from database.repositories.user_repo import UserRepository
@@ -192,6 +193,7 @@ async def run_bot() -> None:
     """Initialize config, logging, DB, Redis, orchestrator, and start polling or webhook."""
     settings = get_settings()
     configure_logging(log_level=settings.log_level, log_format=settings.log_format)
+    log_cookies_startup_status(settings.operator_cookies_path, service_name="bot")
     logger = get_logger("bot.main")
 
     engine = await create_warm_engine_from_settings(settings)

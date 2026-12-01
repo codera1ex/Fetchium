@@ -32,7 +32,7 @@ from core.providers.webpage_fallback import (
     is_pinterest_url,
     is_youtube_url,
 )
-from core.security.cookies import resolve_operator_cookies_path
+from core.security.cookies import inspect_operator_cookies
 from core.security.ssrf import SSRFError, validate_redirect_hop, validate_url, verify_pinned_ip
 from core.security.url_normalizer import normalize_url
 
@@ -190,7 +190,9 @@ def is_youtube_bot_check_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     if any(marker in msg for marker in _YOUTUBE_BOT_CHECK_MARKERS):
         return True
-    return "[youtube]" in msg and "sign in" in msg and "bot" in msg
+    return "[youtube]" in msg and (
+        ("sign in" in msg and "bot" in msg) or "not a bot" in msg or "cookies-from-browser" in msg
+    )
 
 
 def is_transient_range_or_conn_error(exc: Exception) -> bool:
@@ -301,16 +303,29 @@ def _classify_ytdlp_error(
     *,
     cloudflare_challenged: bool = False,
     cookies_configured: bool = False,
+    cookies_status: str | None = None,
 ) -> MediaSaveoError:
     msg = str(exc).lower()
     if is_youtube_bot_check_error(exc):
-        user_msg = (
-            "YouTube requested fresh bot verification for this video. "
-            "Please try another link or try again later."
-            if cookies_configured
-            else "YouTube requested automated bot verification for the server IP. "
-            "Please try another link or configure operator cookies on the server."
-        )
+        if cookies_configured:
+            user_msg = (
+                "YouTube datacenter/server bot verification blocked extraction even with "
+                "configured server cookies. A refreshed operator cookie file "
+                "(OPERATOR_COOKIES_PATH) or PO token (OPERATOR_PO_TOKEN) is required on the server."
+            )
+        elif cookies_status in {"missing", "unreadable", "expired", "invalid_format"}:
+            user_msg = (
+                "YouTube datacenter/server bot verification blocked extraction because the "
+                "configured operator cookie file (OPERATOR_COOKIES_PATH) is missing, unreadable, "
+                "expired, or invalid. A valid operator cookie file (OPERATOR_COOKIES_PATH) or "
+                "PO token (OPERATOR_PO_TOKEN) is required on the server."
+            )
+        else:
+            user_msg = (
+                "YouTube datacenter/server bot verification blocked extraction. An operator "
+                "cookie file (OPERATOR_COOKIES_PATH) or PO token (OPERATOR_PO_TOKEN) is required "
+                "on the server."
+            )
         return MediaSaveoError(
             ErrorCode.ACCESS_RESTRICTED,
             str(exc),
@@ -381,6 +396,7 @@ class YtDlpAdapter(BaseProviderAdapter):
         external_downloader: str | None = "auto",
     ) -> None:
         self._operator_cookies_path = operator_cookies_path
+        self._last_cookies_status: str = "not_configured"
         cleaned_po = operator_po_token.strip() if operator_po_token else ""
         self._operator_po_token: str | None = cleaned_po or None
         self._allow_non_standard_ports = allow_non_standard_ports
@@ -423,10 +439,11 @@ class YtDlpAdapter(BaseProviderAdapter):
         }
         if self._http_chunk_size > 0:
             opts["http_chunk_size"] = self._http_chunk_size
-        cookies_file = resolve_operator_cookies_path(
+        cookies_file, cookies_health = inspect_operator_cookies(
             self._operator_cookies_path,
             require_valid_netscape=True,
         )
+        self._last_cookies_status = "active" if cookies_file is not None else cookies_health.status
         if cookies_file is not None:
             opts["cookiefile"] = str(cookies_file)
         if self._operator_po_token is not None:
@@ -529,6 +546,7 @@ class YtDlpAdapter(BaseProviderAdapter):
             raise MediaSaveoError(ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out.") from exc
         except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as exc:
             cookies_active = "cookiefile" in opts
+            cookies_status = "active" if cookies_active else self._last_cookies_status
             if is_youtube_bot_check_error(exc) and (
                 is_youtube_url(target_url) or is_youtube_url(url)
             ):
@@ -536,6 +554,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                     "ytdlp_youtube_bot_check",
                     stage="discovery",
                     cookies_configured=cookies_active,
+                    cookies_status=cookies_status,
                     has_po_token=self._operator_po_token is not None,
                     hint=(
                         "Configure valid Netscape OPERATOR_COOKIES_PATH (and optional "
@@ -583,6 +602,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                     exc,
                     cloudflare_challenged=cloudflare_challenged,
                     cookies_configured=cookies_active,
+                    cookies_status=cookies_status,
                 )
                 if (is_pinterest_url(target_url) or cloudflare_challenged) and classified.code in {
                     ErrorCode.ACCESS_RESTRICTED,
@@ -894,6 +914,7 @@ class YtDlpAdapter(BaseProviderAdapter):
             downloaded_path = await _execute_attempt(opts)
         except (TimeoutError, yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as exc:
             cookies_active = "cookiefile" in opts
+            cookies_status = "active" if cookies_active else self._last_cookies_status
             if isinstance(
                 exc, (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError)
             ) and is_youtube_bot_check_error(exc):
@@ -902,6 +923,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                     job_id=request.job_id,
                     stage="download",
                     cookies_configured=cookies_active,
+                    cookies_status=cookies_status,
                     has_po_token=self._operator_po_token is not None,
                     hint=(
                         "Configure valid Netscape OPERATOR_COOKIES_PATH (and optional "
@@ -925,6 +947,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                     raise _classify_ytdlp_error(
                         yt_dl_exc,
                         cookies_configured=cookies_active,
+                        cookies_status=cookies_status,
                     ) from yt_dl_exc
 
             cloudflare_challenged = isinstance(
@@ -956,6 +979,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                             imp_dl_exc,
                             cloudflare_challenged=True,
                             cookies_configured=cookies_active,
+                            cookies_status=cookies_status,
                         ) from imp_dl_exc
                 else:
                     logger.info(
@@ -998,6 +1022,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                             raise _classify_ytdlp_error(
                                 fmt_dl_exc,
                                 cookies_configured=cookies_active,
+                                cookies_status=cookies_status,
                             ) from fmt_dl_exc
                         exc = fmt_dl_exc
 
@@ -1006,7 +1031,11 @@ class YtDlpAdapter(BaseProviderAdapter):
                     raise MediaSaveoError(
                         ErrorCode.JOB_TIMEOUT, "Media download timed out."
                     ) from exc
-                raise _classify_ytdlp_error(exc, cookies_configured=cookies_active) from exc
+                raise _classify_ytdlp_error(
+                    exc,
+                    cookies_configured=cookies_active,
+                    cookies_status=cookies_status,
+                ) from exc
 
             logger.warning(
                 "ytdlp_range_or_conn_fallback",
@@ -1074,7 +1103,11 @@ class YtDlpAdapter(BaseProviderAdapter):
                         raise MediaSaveoError(
                             ErrorCode.JOB_TIMEOUT, "Media download timed out."
                         ) from retry_exc
-                    raise _classify_ytdlp_error(retry_exc) from retry_exc
+                    raise _classify_ytdlp_error(
+                        retry_exc,
+                        cookies_configured=cookies_active,
+                        cookies_status=cookies_status,
+                    ) from retry_exc
 
                 retry_err_lower = str(retry_exc).lower()
                 logger.warning(
@@ -1099,7 +1132,11 @@ class YtDlpAdapter(BaseProviderAdapter):
                         progress_cb=progress_cb,
                     )
                     if direct_recovered is None:
-                        raise _classify_ytdlp_error(hls_exc) from hls_exc
+                        raise _classify_ytdlp_error(
+                            hls_exc,
+                            cookies_configured=cookies_active,
+                            cookies_status=cookies_status,
+                        ) from hls_exc
                     downloaded_path = direct_recovered
 
         if downloaded_path.stat().st_size > request.max_file_size_bytes:
