@@ -25,3 +25,11 @@ def test_redact_sensitive_text_masks_embedded_creds_and_keys() -> None:
     assert "k123" not in redacted
     assert "auth=[REDACTED]" in redacted
     assert "key=[REDACTED]" in redacted
+
+
+def test_redact_sensitive_text_masks_socks_proxy_credentials() -> None:
+    msg = "ProxyError connecting to socks5://proxyuser:proxypass99@10.20.30.40:1080"
+    redacted = redact_sensitive_text(msg)
+    assert "proxyuser" not in redacted
+    assert "proxypass99" not in redacted
+    assert "socks5://[REDACTED]@10.20.30.40:1080" in redacted

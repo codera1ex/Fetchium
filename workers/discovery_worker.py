@@ -217,6 +217,7 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
     log_ytdlp_js_startup_status(
         service_name="discovery_worker",
         has_po_token=bool(settings.operator_po_token),
+        has_youtube_proxy=bool(settings.operator_youtube_proxy_url),
     )
 
     engine = await create_warm_engine_from_settings(settings)
@@ -240,6 +241,7 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
                     if settings.operator_po_token
                     else None
                 ),
+                operator_youtube_proxy_url=settings.operator_youtube_proxy_url,
                 allow_non_standard_ports=settings.allow_non_standard_ports,
                 download_timeout_seconds=settings.download_timeout_seconds,
                 concurrent_fragments=settings.ytdlp_concurrent_fragments,

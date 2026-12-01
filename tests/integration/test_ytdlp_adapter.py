@@ -670,3 +670,137 @@ async def test_ytdlp_po_token_wiring_and_rotated_cookies_bot_check(
     assert bot_events[0]["has_po_token"] is True
     assert all("SECRET_PO_TOK_VAL" not in str(fields) for _, fields in warn_logs)
     assert all("SECRET_SID_COOKIE" not in str(fields) for _, fields in warn_logs)
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_youtube_proxy_injection_isolation_and_fallback_preservation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("core.providers.ytdlp_adapter.validate_url", AsyncMock(return_value=None))
+    monkeypatch.setattr("core.providers.ytdlp_adapter.shutil.which", lambda _name: None)
+
+    proxy_url = "socks5://proxy_u:PROXY_SECRET_PW@proxy.example.net:1080"
+    adapter = YtDlpAdapter(operator_youtube_proxy_url=f'  "{proxy_url}"  ')
+
+    # Blank proxy setting produces no proxy option anywhere
+    blank_adapter = YtDlpAdapter(operator_youtube_proxy_url="   ")
+    assert "proxy" not in blank_adapter._base_ydl_opts(
+        target_url="https://www.youtube.com/watch?v=kba70yIngds"
+    )
+
+    # Logger scrubs embedded proxy credentials so proxy secrets never hit logs
+    call_logger = _YtdlpCallLogger()
+    call_logger.warning(f"Unable to connect via proxy {proxy_url}")
+    assert "PROXY_SECRET_PW" not in call_logger.warnings[0]
+    assert "proxy_u" not in call_logger.warnings[0]
+
+    warn_logs: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "core.providers.ytdlp_adapter.logger.warning",
+        lambda event, **kw: warn_logs.append((event, kw)),
+    )
+
+    # 1. Discovery: YouTube injects proxy (and preserves it on fallback retry),
+    # whereas non-YouTube URLs leave proxy unset.
+    discover_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_extract(_self: YtDlpAdapter, url: str, opts: dict[str, Any]) -> dict[str, Any]:
+        discover_calls.append((url, dict(opts)))
+        if "youtube.com" in url and len([c for c in discover_calls if "youtube.com" in c[0]]) == 1:
+            raise yt_dlp.utils.DownloadError(
+                "ERROR: [youtube] kba70yIngds: Sign in to confirm you\u2019re not a bot."
+            )
+        return {
+            "id": "vid1",
+            "title": "Sample",
+            "webpage_url": url,
+            "formats": [
+                {
+                    "format_id": "18",
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "height": 360,
+                    "protocol": "https",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(YtDlpAdapter, "_extract_info_sync", fake_extract)
+
+    await adapter.discover("https://www.youtube.com/watch?v=kba70yIngds")
+    await adapter.discover("https://www.instagram.com/reel/XYZ/")
+    yt_discover_opts = [opts for u, opts in discover_calls if "youtube.com" in u]
+    ig_discover_opts = [opts for u, opts in discover_calls if "instagram.com" in u]
+    assert len(yt_discover_opts) == 2
+    assert yt_discover_opts[0]["proxy"] == proxy_url
+    assert yt_discover_opts[1]["proxy"] == proxy_url
+    assert yt_discover_opts[1]["extractor_args"]["youtube"]["player_client"] == ["android_vr", "tv"]
+    assert len(ig_discover_opts) == 1
+    assert "proxy" not in ig_discover_opts[0]
+    bot_events = [fields for event, fields in warn_logs if event == "ytdlp_youtube_bot_check"]
+    assert bot_events and bot_events[0]["has_youtube_proxy"] is True
+    assert all("PROXY_SECRET_PW" not in str(fields) for _, fields in warn_logs)
+
+    # 2. Download: YouTube injects proxy (and skips aria2c + direct unproxied stream),
+    # preserves proxy on client fallback retry, and excludes proxy for non-YouTube URLs.
+    download_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_download(_self: YtDlpAdapter, url: str, opts: dict[str, Any]) -> Path:
+        download_calls.append((url, dict(opts)))
+        if "youtu.be" in url and len([c for c in download_calls if "youtu.be" in c[0]]) == 1:
+            raise yt_dlp.utils.DownloadError(
+                "ERROR: [youtube] kba70yIngds: Sign in to confirm you're not a bot."
+            )
+        out = tmp_path / f"dl_{len(download_calls)}.mp4"
+        out.write_bytes(b"mp4bytes")
+        return out
+
+    monkeypatch.setattr(YtDlpAdapter, "_download_sync", fake_download)
+    direct_stream_mock = AsyncMock(
+        side_effect=lambda req, _ws, **_kw: (
+            tmp_path / "should_not_use_unproxied.mp4" if req.selected_format.direct_url else None
+        )
+    )
+    monkeypatch.setattr(YtDlpAdapter, "_try_download_direct_stream", direct_stream_mock)
+
+    yt_req = ProcessingRequest(
+        job_id="job-yt-proxy",
+        provider_id="ytdlp",
+        source_url="https://youtu.be/kba70yIngds",
+        selected_format=MediaFormat(
+            format_id="18",
+            format_signature="mp4_360p",
+            label="360p MP4",
+            ext="mp4",
+            output_kind=OutputKind.VIDEO_MP4,
+            direct_url="https://rr1.googlevideo.com/videoplayback?ip=1.2.3.4",
+        ),
+    )
+    yt_out = await adapter.download(yt_req, tmp_path)
+    assert yt_out.exists()
+    direct_stream_mock.assert_not_awaited()
+
+    non_yt_req = ProcessingRequest(
+        job_id="job-non-yt-direct",
+        provider_id="ytdlp",
+        source_url="https://www.xnxx.com/video-123/test",
+        selected_format=MediaFormat(
+            format_id="best",
+            format_signature="mp4_720p",
+            label="720p MP4",
+            ext="mp4",
+            output_kind=OutputKind.VIDEO_MP4,
+        ),
+    )
+    await adapter.download(non_yt_req, tmp_path)
+
+    yt_dl_opts = [opts for u, opts in download_calls if "youtu.be" in u]
+    xn_dl_opts = [opts for u, opts in download_calls if "xnxx.com" in u]
+    assert len(yt_dl_opts) == 2
+    assert yt_dl_opts[0]["proxy"] == proxy_url
+    assert yt_dl_opts[1]["proxy"] == proxy_url
+    assert "external_downloader" not in yt_dl_opts[0]
+    assert len(xn_dl_opts) == 1
+    assert "proxy" not in xn_dl_opts[0]

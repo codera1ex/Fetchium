@@ -105,6 +105,7 @@ class Settings(BaseSettings):
     # Optional Operator-Managed Stability Fallback
     operator_cookies_path: Path | None = None
     operator_po_token: SecretStr | None = None
+    operator_youtube_proxy_url: str | None = None
 
     @field_validator(
         "webhook_url",
@@ -120,6 +121,7 @@ class Settings(BaseSettings):
         "sticker_success_id",
         "ytdlp_external_downloader",
         "operator_po_token",
+        "operator_youtube_proxy_url",
         mode="before",
     )
     @classmethod

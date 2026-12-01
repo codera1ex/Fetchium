@@ -194,7 +194,11 @@ async def run_bot() -> None:
     settings = get_settings()
     configure_logging(log_level=settings.log_level, log_format=settings.log_format)
     log_cookies_startup_status(settings.operator_cookies_path, service_name="bot")
-    log_ytdlp_js_startup_status(service_name="bot", has_po_token=bool(settings.operator_po_token))
+    log_ytdlp_js_startup_status(
+        service_name="bot",
+        has_po_token=bool(settings.operator_po_token),
+        has_youtube_proxy=bool(settings.operator_youtube_proxy_url),
+    )
     logger = get_logger("bot.main")
 
     engine = await create_warm_engine_from_settings(settings)
@@ -225,6 +229,7 @@ async def run_bot() -> None:
                     if settings.operator_po_token
                     else None
                 ),
+                operator_youtube_proxy_url=settings.operator_youtube_proxy_url,
                 allow_non_standard_ports=settings.allow_non_standard_ports,
                 download_timeout_seconds=settings.download_timeout_seconds,
                 concurrent_fragments=settings.ytdlp_concurrent_fragments,

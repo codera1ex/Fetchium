@@ -39,6 +39,7 @@ from core.providers.webpage_fallback import (
     is_youtube_url,
 )
 from core.security.cookies import inspect_operator_cookies
+from core.security.redactor import redact_sensitive_text
 from core.security.ssrf import SSRFError, validate_redirect_hop, validate_url, verify_pinned_ip
 from core.security.url_normalizer import normalize_url
 
@@ -162,6 +163,21 @@ _PO_TOKEN_ISSUE_MARKERS = (
 )
 
 
+def _clean_optional_config_str(raw_value: str | None) -> str | None:
+    """Strip whitespace and matching quotes from optional config strings; empty becomes None."""
+    if not raw_value:
+        return None
+    cleaned = raw_value.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned or None
+
+
+def _first_youtube_url(*urls: str) -> str | None:
+    """Return the first YouTube URL from candidate strings, or None when none match."""
+    return next((candidate for candidate in urls if is_youtube_url(candidate)), None)
+
+
 def clear_ytdlp_js_diagnostic_cache() -> None:
     """Reset deduplicated yt-dlp JS runtime startup diagnostics (for isolated tests)."""
     _LOGGED_JS_STARTUP_STATES.clear()
@@ -199,11 +215,15 @@ def log_ytdlp_js_startup_status(
     *,
     service_name: str = "worker",
     has_po_token: bool = False,
+    has_youtube_proxy: bool = False,
 ) -> YtdlpJsCapabilities:
     """Emit a once-per-process diagnostic summarizing yt-dlp JS runtime & EJS solver health."""
     caps = inspect_ytdlp_js_capabilities()
     if not caps.js_runtimes:
-        key = f"{service_name}:no_js_runtime:{caps.has_ejs_package}:{has_po_token}"
+        key = (
+            f"{service_name}:no_js_runtime:{caps.has_ejs_package}"
+            f":{has_po_token}:{has_youtube_proxy}"
+        )
         if key not in _LOGGED_JS_STARTUP_STATES:
             _LOGGED_JS_STARTUP_STATES.add(key)
             logger.warning(
@@ -212,13 +232,17 @@ def log_ytdlp_js_startup_status(
                 js_runtimes=[],
                 has_ejs_package=caps.has_ejs_package,
                 has_po_token=has_po_token,
+                has_youtube_proxy=has_youtube_proxy,
                 hint=(
                     "Install Deno or Node.js (>=22) and yt-dlp[default] (yt-dlp-ejs) so "
                     "YouTube n-challenge solving does not fall back to storyboard-only responses."
                 ),
             )
     elif not caps.has_ejs_package:
-        key = f"{service_name}:missing_ejs:{','.join(caps.js_runtimes)}:{has_po_token}"
+        key = (
+            f"{service_name}:missing_ejs:{','.join(caps.js_runtimes)}"
+            f":{has_po_token}:{has_youtube_proxy}"
+        )
         if key not in _LOGGED_JS_STARTUP_STATES:
             _LOGGED_JS_STARTUP_STATES.add(key)
             logger.warning(
@@ -227,6 +251,7 @@ def log_ytdlp_js_startup_status(
                 js_runtimes=list(caps.js_runtimes),
                 has_ejs_package=False,
                 has_po_token=has_po_token,
+                has_youtube_proxy=has_youtube_proxy,
                 remote_components=list(caps.remote_components),
                 hint=(
                     "Using remote EJS fallback because yt-dlp-ejs is not installed; "
@@ -234,7 +259,9 @@ def log_ytdlp_js_startup_status(
                 ),
             )
     else:
-        key = f"{service_name}:ready:{','.join(caps.js_runtimes)}:{has_po_token}"
+        key = (
+            f"{service_name}:ready:{','.join(caps.js_runtimes)}:{has_po_token}:{has_youtube_proxy}"
+        )
         if key not in _LOGGED_JS_STARTUP_STATES:
             _LOGGED_JS_STARTUP_STATES.add(key)
             logger.info(
@@ -243,6 +270,7 @@ def log_ytdlp_js_startup_status(
                 js_runtimes=list(caps.js_runtimes),
                 has_ejs_package=True,
                 has_po_token=has_po_token,
+                has_youtube_proxy=has_youtube_proxy,
             )
     return caps
 
@@ -280,7 +308,8 @@ class _YtdlpCallLogger:
 
     @staticmethod
     def _scrub(message: Any) -> str:
-        text = _SCRUB_QUERY_RE.sub(r"\1?...", str(message or "").strip())
+        text = redact_sensitive_text(str(message or "").strip())
+        text = _SCRUB_QUERY_RE.sub(r"\1?...", text)
         text = _SCRUB_GOT_TOKEN_RE.sub(r"\1<redacted>\2", text)
         return text[:400]
 
@@ -648,6 +677,7 @@ class YtDlpAdapter(BaseProviderAdapter):
         *,
         operator_cookies_path: Path | None = None,
         operator_po_token: str | None = None,
+        operator_youtube_proxy_url: str | None = None,
         allow_non_standard_ports: bool = False,
         discover_timeout_seconds: int = 45,
         download_timeout_seconds: int = 900,
@@ -657,8 +687,10 @@ class YtDlpAdapter(BaseProviderAdapter):
     ) -> None:
         self._operator_cookies_path = operator_cookies_path
         self._last_cookies_status: str = "not_configured"
-        cleaned_po = operator_po_token.strip() if operator_po_token else ""
-        self._operator_po_token: str | None = cleaned_po or None
+        self._operator_po_token: str | None = _clean_optional_config_str(operator_po_token)
+        self._operator_youtube_proxy_url: str | None = _clean_optional_config_str(
+            operator_youtube_proxy_url
+        )
         self._allow_non_standard_ports = allow_non_standard_ports
         self._discover_timeout = discover_timeout_seconds
         self._download_timeout = download_timeout_seconds
@@ -669,7 +701,7 @@ class YtDlpAdapter(BaseProviderAdapter):
     def can_handle(self, url: str) -> bool:
         return url.strip().lower().startswith(("http://", "https://"))
 
-    def _base_ydl_opts(self) -> dict[str, Any]:
+    def _base_ydl_opts(self, *, target_url: str | None = None) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
@@ -714,6 +746,8 @@ class YtDlpAdapter(BaseProviderAdapter):
         po_tokens = _format_po_token_args(self._operator_po_token)
         if po_tokens:
             opts["extractor_args"] = {"youtube": {"po_token": po_tokens}}
+        if target_url and is_youtube_url(target_url) and self._operator_youtube_proxy_url:
+            opts["proxy"] = self._operator_youtube_proxy_url
         return opts
 
     def _log_extraction_diagnostics(
@@ -765,6 +799,7 @@ class YtDlpAdapter(BaseProviderAdapter):
             cookies_configured=cookies_configured,
             cookies_status=cookies_status,
             has_po_token=bool(self._operator_po_token),
+            has_youtube_proxy=bool(self._operator_youtube_proxy_url),
             hint=hint,
             **extra,
         )
@@ -838,7 +873,9 @@ class YtDlpAdapter(BaseProviderAdapter):
                 0.0 if redirect_cache_hit else round((time.perf_counter() - t_redir) * 1000.0, 2)
             )
 
-        opts = self._base_ydl_opts()
+        is_yt = is_youtube_url(target_url) or is_youtube_url(url)
+        yt_proxy_target = _first_youtube_url(target_url, url)
+        opts = self._base_ydl_opts(target_url=yt_proxy_target)
         ydl_logger = _YtdlpCallLogger()
         opts["logger"] = ydl_logger
         opts["http_headers"] = build_request_headers(target_url)
@@ -856,7 +893,6 @@ class YtDlpAdapter(BaseProviderAdapter):
 
         cookies_active = "cookiefile" in opts
         cookies_status = "active" if cookies_active else self._last_cookies_status
-        is_yt = is_youtube_url(target_url) or is_youtube_url(url)
 
         info: dict[str, Any] = {}
         diagnostics = YtdlpDiagnosticSignals()
@@ -956,6 +992,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                     cookies_rotated=diagnostics.cookies_rotated,
                     po_token_issue=diagnostics.po_token_issue,
                     has_po_token=self._operator_po_token is not None,
+                    has_youtube_proxy=bool(self._operator_youtube_proxy_url),
                     hint=(
                         "Configure valid Netscape OPERATOR_COOKIES_PATH (from an isolated private "
                         "session) and OPERATOR_PO_TOKEN if YouTube datacenter bot verification "
@@ -1265,11 +1302,15 @@ class YtDlpAdapter(BaseProviderAdapter):
                 allow_non_standard_ports=self._allow_non_standard_ports,
             )
 
-        fast_path = await self._try_download_direct_stream(
-            request,
-            workspace_dir,
-            progress_cb=progress_cb,
-        )
+        is_yt_source = is_youtube_url(download_url) or is_youtube_url(request.source_url)
+        yt_proxy_target = _first_youtube_url(download_url, request.source_url)
+        fast_path: Path | None = None
+        if not (is_yt_source and self._operator_youtube_proxy_url):
+            fast_path = await self._try_download_direct_stream(
+                request,
+                workspace_dir,
+                progress_cb=progress_cb,
+            )
         if fast_path is not None:
             return fast_path
 
@@ -1308,8 +1349,7 @@ class YtDlpAdapter(BaseProviderAdapter):
         )
         is_hls_req = _is_hls_format_selector(req_fmt)
         is_pin_source = is_pinterest_url(download_url) or is_pinterest_url(request.source_url)
-        is_yt_source = is_youtube_url(download_url) or is_youtube_url(request.source_url)
-        opts = self._base_ydl_opts()
+        opts = self._base_ydl_opts(target_url=yt_proxy_target)
         ydl_logger = _YtdlpCallLogger()
         opts["logger"] = ydl_logger
         opts["http_headers"] = build_request_headers(download_url)
@@ -1327,7 +1367,13 @@ class YtDlpAdapter(BaseProviderAdapter):
             opts["merge_output_format"] = "mp4"
 
         ext_dl = resolve_external_downloader(self._external_downloader)
-        if ext_dl == "aria2c" and "+" not in req_fmt and not is_hls_req and not is_pin_source:
+        if (
+            ext_dl == "aria2c"
+            and "+" not in req_fmt
+            and not is_hls_req
+            and not is_pin_source
+            and "proxy" not in opts
+        ):
             opts["external_downloader"] = "aria2c"
             opts["external_downloader_args"] = {
                 "default": [
@@ -1389,6 +1435,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                     cookies_rotated=diagnostics.cookies_rotated,
                     po_token_issue=diagnostics.po_token_issue,
                     has_po_token=self._operator_po_token is not None,
+                    has_youtube_proxy=bool(self._operator_youtube_proxy_url),
                     hint=(
                         "Configure valid Netscape OPERATOR_COOKIES_PATH (from an isolated private "
                         "session) and OPERATOR_PO_TOKEN if YouTube datacenter bot verification "
@@ -1583,7 +1630,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                 hls_ffmpeg: bool = False,
                 err_lower: str = initial_err_lower,
             ) -> dict[str, Any]:
-                retry_opts = self._base_ydl_opts()
+                retry_opts = self._base_ydl_opts(target_url=yt_proxy_target)
                 retry_opts["http_headers"] = build_request_headers(download_url)
                 retry_opts.pop("http_chunk_size", None)
                 retry_opts.pop("external_downloader", None)
@@ -1680,7 +1727,9 @@ class YtDlpAdapter(BaseProviderAdapter):
         progress_cb: ProgressCallback | None = None,
     ) -> Path | None:
         """Last-resort plain HTTP GET on best progressive stream URL when yt-dlp Range fails."""
-        extract_opts = self._base_ydl_opts()
+        extract_opts = self._base_ydl_opts(
+            target_url=_first_youtube_url(download_url, request.source_url)
+        )
         extract_opts["http_headers"] = build_request_headers(download_url)
         extract_opts.update({"skip_download": True, "noplaylist": True})
         try:

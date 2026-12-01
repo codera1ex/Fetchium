@@ -36,7 +36,7 @@ _SENSITIVE_KEY_PATTERN = re.compile(
 )
 
 _EMBEDDED_CREDS_PATTERN = re.compile(
-    r"(https?://)([^/@\s]+):([^/@\s]+)@",
+    r"([a-z][a-z0-9+.-]*://)[^/@\s]+@",
     re.IGNORECASE,
 )
 

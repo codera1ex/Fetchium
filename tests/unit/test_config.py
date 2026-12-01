@@ -20,9 +20,18 @@ def test_settings_empty_optional_paths_become_none(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("BOT_TOKEN", "12345:test_token")
     monkeypatch.setenv("WEBHOOK_URL", "")
     monkeypatch.setenv("OPERATOR_COOKIES_PATH", "")
+    monkeypatch.setenv("OPERATOR_YOUTUBE_PROXY_URL", "   ")
     settings = Settings(_env_file=None)
     assert settings.webhook_url is None
     assert settings.operator_cookies_path is None
+    assert settings.operator_youtube_proxy_url is None
+
+
+def test_settings_strips_youtube_proxy_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOT_TOKEN", "12345:test_token")
+    monkeypatch.setenv("OPERATOR_YOUTUBE_PROXY_URL", '  "socks5://user:pass@proxy.example:1080"  ')
+    settings = Settings(_env_file=None)
+    assert settings.operator_youtube_proxy_url == "socks5://user:pass@proxy.example:1080"
 
 
 def test_settings_requires_bot_token(monkeypatch: pytest.MonkeyPatch) -> None:
