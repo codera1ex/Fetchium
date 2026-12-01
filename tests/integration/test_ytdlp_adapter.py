@@ -13,6 +13,7 @@ from core.providers.ytdlp_adapter import (
     YtDlpAdapter,
     _classify_ytdlp_error,
     is_cloudflare_or_bot_403_error,
+    is_youtube_bot_check_error,
     resolve_impersonate_target,
 )
 
@@ -205,3 +206,115 @@ async def test_ytdlp_cloudflare_403_not_drm_and_handles_impersonate_fallback(
     )
     assert known_drm.code == ErrorCode.ACCESS_RESTRICTED
     assert "DRM-protected" in known_drm.user_message
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_youtube_bot_check_client_fallback_and_guidance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("core.providers.ytdlp_adapter.validate_url", AsyncMock(return_value=None))
+    monkeypatch.setattr("core.providers.ytdlp_adapter.shutil.which", lambda _name: None)
+
+    unicode_bot_err = yt_dlp.utils.DownloadError(
+        "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you\u2019re not a bot. "
+        "Use --cookies-from-browser or --cookies for the authentication."
+    )
+    ascii_bot_err = yt_dlp.utils.DownloadError(
+        "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot."
+    )
+    assert is_youtube_bot_check_error(unicode_bot_err) is True
+    assert is_youtube_bot_check_error(ascii_bot_err) is True
+    assert is_youtube_bot_check_error(yt_dlp.utils.DownloadError("HTTP Error 404")) is False
+
+    err_no_cookies = _classify_ytdlp_error(unicode_bot_err, cookies_configured=False)
+    assert err_no_cookies.code == ErrorCode.ACCESS_RESTRICTED
+    assert "drm" not in err_no_cookies.user_message.lower()
+    assert "cookie" in err_no_cookies.user_message.lower()
+
+    err_with_cookies = _classify_ytdlp_error(unicode_bot_err, cookies_configured=True)
+    assert err_with_cookies.code == ErrorCode.ACCESS_RESTRICTED
+    assert "drm" not in err_with_cookies.user_message.lower()
+
+    adapter = YtDlpAdapter(operator_po_token="secret_po_token_value")
+    base_opts = adapter._base_ydl_opts()
+    assert base_opts["extractor_args"]["youtube"]["po_token"] == ["web.gvs+secret_po_token_value"]
+
+    warn_logs: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "core.providers.ytdlp_adapter.logger.warning",
+        lambda event, **kw: warn_logs.append((event, kw)),
+    )
+
+    discover_attempts: list[dict[str, Any]] = []
+
+    def fake_extract(_self: YtDlpAdapter, _url: str, opts: dict[str, Any]) -> dict[str, Any]:
+        discover_attempts.append(dict(opts))
+        if len(discover_attempts) == 1:
+            raise unicode_bot_err
+        return {
+            "id": "dQw4w9WgXcQ",
+            "title": "Sample Video",
+            "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "formats": [
+                {
+                    "format_id": "18",
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "height": 360,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(YtDlpAdapter, "_extract_info_sync", fake_extract)
+    result = await adapter.discover("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert result.items[0].title == "Sample Video"
+    assert len(discover_attempts) == 2
+    assert discover_attempts[1]["extractor_args"]["youtube"]["player_client"] == [
+        "android_vr",
+        "tv",
+    ]
+    assert any(event == "ytdlp_youtube_bot_check" for event, _ in warn_logs)
+    assert all("secret_po_token_value" not in str(fields) for _, fields in warn_logs)
+
+    download_attempts: list[dict[str, Any]] = []
+
+    def fake_download(_self: YtDlpAdapter, _url: str, opts: dict[str, Any]) -> Path:
+        download_attempts.append(dict(opts))
+        if len(download_attempts) == 1:
+            raise unicode_bot_err
+        out = tmp_path / "yt_recovered.mp4"
+        out.write_bytes(b"mp4-ok")
+        return out
+
+    monkeypatch.setattr(YtDlpAdapter, "_download_sync", fake_download)
+    req = ProcessingRequest(
+        job_id="job-yt-fallback",
+        provider_id="ytdlp",
+        source_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        selected_format=MediaFormat(
+            format_id="best",
+            format_signature="mp4_720p",
+            label="720p MP4",
+            ext="mp4",
+            output_kind=OutputKind.VIDEO_MP4,
+        ),
+    )
+    downloaded = await adapter.download(req, tmp_path)
+    assert downloaded.exists()
+    assert len(download_attempts) == 2
+    assert download_attempts[1]["extractor_args"]["youtube"]["player_client"] == [
+        "android_vr",
+        "tv",
+    ]
+
+    # When fallback also raises bot-check, adapter raises ACCESS_RESTRICTED with guidance
+    def fake_download_always_bot(_self: YtDlpAdapter, _url: str, _opts: dict[str, Any]) -> Path:
+        raise unicode_bot_err
+
+    monkeypatch.setattr(YtDlpAdapter, "_download_sync", fake_download_always_bot)
+    with pytest.raises(MediaSaveoError) as yt_err:
+        await adapter.download(req, tmp_path)
+    assert yt_err.value.code == ErrorCode.ACCESS_RESTRICTED
+    assert "drm" not in yt_err.value.user_message.lower()

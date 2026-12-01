@@ -500,3 +500,242 @@ async def test_processing_worker_direct_mode_falls_back_to_webpage_media_when_yt
 
     direct_adapter.download.assert_awaited_once()
     delivery_router.deliver_file.assert_awaited_once()
+
+
+def test_empty_cookies_startup_logs_not_configured_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.security.cookies import log_cookies_startup_status
+
+    clear_cookies_warning_cache()
+    info_calls: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(
+        "core.security.cookies.logger.info",
+        lambda event, **kw: info_calls.append((event, kw)),
+    )
+
+    status1 = log_cookies_startup_status(None, service_name="processing_worker")
+    status2 = log_cookies_startup_status("", service_name="discovery_worker")
+
+    assert status1.configured is False
+    assert status2.configured is False
+    assert status1.status == "not_configured"
+    assert len(info_calls) == 1
+    assert info_calls[0][0] == "operator_cookies_not_configured"
+    clear_cookies_warning_cache()
+
+
+@pytest.mark.asyncio
+async def test_direct_mode_youtube_bot_check_skips_fallbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.queue.job_queue import ProcessingTask
+
+    job_id = uuid4()
+    queue = MagicMock()
+    queue.is_cancelled = AsyncMock(return_value=False)
+    queue.publish_progress = AsyncMock()
+    queue.release_user_slot = AsyncMock()
+
+    ytdlp_adapter = MagicMock()
+    ytdlp_adapter.provider_id = "ytdlp"
+    ytdlp_adapter.download = AsyncMock(
+        side_effect=MediaSaveoError(
+            code=ErrorCode.ACCESS_RESTRICTED,
+            detail="youtube bot check",
+            user_message="YouTube requested bot verification on this server IP.",
+        )
+    )
+
+    gallery_adapter = MagicMock()
+    gallery_adapter.provider_id = "gallery_dl"
+    gallery_adapter.discover = AsyncMock()
+
+    direct_adapter = MagicMock()
+    direct_adapter.provider_id = "direct_media"
+    direct_adapter.download = AsyncMock()
+
+    registry = MagicMock()
+    registry.resolve.return_value = ytdlp_adapter
+    registry.get_by_id.side_effect = lambda pid: {
+        "ytdlp": ytdlp_adapter,
+        "gallery_dl": gallery_adapter,
+        "direct_media": direct_adapter,
+    }[pid]
+
+    webpage_fallback_mock = AsyncMock()
+    monkeypatch.setattr(
+        "workers.processing_worker.discover_webpage_fallback",
+        webpage_fallback_mock,
+    )
+
+    processor = MagicMock()
+    delivery_router = MagicMock(spec=HybridDeliveryRouter)
+    delivery_router.try_deliver_cached = AsyncMock(return_value=None)
+
+    await process_media_task(
+        ProcessingTask(
+            job_id=str(job_id),
+            user_id=77,
+            chat_id=77,
+            status_message_id=15,
+            item_index=0,
+            format_signature="mp4_720p",
+            direct_mode=True,
+            source_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            url_hash="a" * 64,
+        ),
+        job_repo=MagicMock(),
+        queue=queue,
+        registry=registry,
+        processor=processor,
+        delivery_router=delivery_router,
+        temp_root=tmp_path,
+        max_file_size_bytes=50_000_000,
+    )
+
+    failed_events = [
+        call.args[0]
+        for call in queue.publish_progress.await_args_list
+        if call.args and call.args[0].stage.lower() == "failed"
+    ]
+    assert len(failed_events) == 1
+    assert "bot verification" in failed_events[0].detail.lower()
+    gallery_adapter.discover.assert_not_awaited()
+    webpage_fallback_mock.assert_not_awaited()
+    direct_adapter.download.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_mode_non_youtube_processing_failed_uses_webpage_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.contracts.media import DiscoveryCountKind, DiscoveryResult, MediaItem
+    from core.queue.job_queue import ProcessingTask
+
+    job_id = uuid4()
+    queue = MagicMock()
+    queue.is_cancelled = AsyncMock(return_value=False)
+    queue.publish_progress = AsyncMock()
+    queue.release_user_slot = AsyncMock()
+
+    ytdlp_adapter = MagicMock()
+    ytdlp_adapter.provider_id = "ytdlp"
+    ytdlp_adapter.download = AsyncMock(
+        side_effect=MediaSaveoError(
+            code=ErrorCode.PROCESSING_FAILED,
+            detail="ytdlp extractor crash",
+            user_message="Could not download media.",
+        )
+    )
+
+    gallery_adapter = MagicMock()
+    gallery_adapter.provider_id = "gallery_dl"
+    gallery_adapter.discover = AsyncMock(
+        side_effect=MediaSaveoError(
+            code=ErrorCode.SOURCE_UNSUPPORTED,
+            detail="not supported",
+            user_message="Unsupported",
+        )
+    )
+
+    direct_file = tmp_path / "recovered.mp4"
+
+    async def fake_direct_download(
+        _req: ProcessingRequest,
+        workspace_dir: Path,
+        progress_cb: object = None,
+    ) -> Path:
+        _ = progress_cb
+        out = workspace_dir / "recovered.mp4"
+        out.write_bytes(b"mp4-fallback-bytes")
+        return out
+
+    direct_adapter = MagicMock()
+    direct_adapter.provider_id = "direct_media"
+    direct_adapter.download = AsyncMock(side_effect=fake_direct_download)
+
+    registry = MagicMock()
+    registry.resolve.return_value = ytdlp_adapter
+    registry.get_by_id.side_effect = lambda pid: {
+        "ytdlp": ytdlp_adapter,
+        "gallery_dl": gallery_adapter,
+        "direct_media": direct_adapter,
+    }[pid]
+
+    async def fake_webpage_fallback(_url: str) -> DiscoveryResult:
+        return DiscoveryResult(
+            provider_id="direct_media",
+            normalized_url="https://example.com/post/99",
+            url_hash="b" * 64,
+            count_kind=DiscoveryCountKind.SINGLE,
+            items=[
+                MediaItem(
+                    item_index=0,
+                    title="Recovered Video",
+                    source_url="https://cdn.example.com/recovered.mp4",
+                    webpage_url="https://example.com/post/99",
+                    formats=[
+                        MediaFormat(
+                            format_id="direct_video",
+                            format_signature="mp4_720p",
+                            label="MP4 Video",
+                            ext="mp4",
+                            output_kind=OutputKind.VIDEO_MP4,
+                            direct_url="https://cdn.example.com/recovered.mp4",
+                        )
+                    ],
+                )
+            ],
+            total_available_count=1,
+        )
+
+    monkeypatch.setattr(
+        "workers.processing_worker.discover_webpage_fallback", fake_webpage_fallback
+    )
+
+    processor = MagicMock()
+    processor.process = AsyncMock(
+        return_value=ProcessedOutput(
+            file_path=direct_file,
+            output_kind=OutputKind.VIDEO_MP4,
+            file_size_bytes=18,
+            duration_seconds=5,
+            width=720,
+            height=1280,
+            audio_codec="aac",
+        )
+    )
+    direct_file.write_bytes(b"mp4-fallback-bytes")
+
+    delivery_router = MagicMock(spec=HybridDeliveryRouter)
+    delivery_router.try_deliver_cached = AsyncMock(return_value=None)
+    delivery_router.deliver_file = AsyncMock(
+        return_value=SimpleNamespace(via="bot_api", delivered_message_ids=(903,))
+    )
+
+    await process_media_task(
+        ProcessingTask(
+            job_id=str(job_id),
+            user_id=77,
+            chat_id=77,
+            status_message_id=15,
+            item_index=0,
+            format_signature="mp4_720p",
+            direct_mode=True,
+            source_url="https://example.com/post/99",
+            url_hash="b" * 64,
+        ),
+        job_repo=MagicMock(),
+        queue=queue,
+        registry=registry,
+        processor=processor,
+        delivery_router=delivery_router,
+        temp_root=tmp_path,
+        max_file_size_bytes=50_000_000,
+    )
+
+    direct_adapter.download.assert_awaited_once()
+    delivery_router.deliver_file.assert_awaited_once()

@@ -28,6 +28,7 @@ from core.queue.job_queue import (
 )
 from core.queue.redis_client import close_redis_client, get_redis_client_from_settings
 from core.runtime import install_shutdown_signals
+from core.security.cookies import log_cookies_startup_status
 from core.security.url_normalizer import normalize_url
 from database.repositories.job_repo import JobRepository
 from database.session import create_session_factory, create_warm_engine_from_settings
@@ -212,6 +213,7 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
     """Run the discovery worker loop with bounded task concurrency."""
     settings = get_settings()
     configure_logging(log_level=settings.log_level, log_format=settings.log_format)
+    log_cookies_startup_status(settings.operator_cookies_path, service_name="discovery_worker")
 
     engine = await create_warm_engine_from_settings(settings)
     session_factory = create_session_factory(engine)
@@ -229,6 +231,11 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
             ),
             YtDlpAdapter(
                 operator_cookies_path=settings.operator_cookies_path,
+                operator_po_token=(
+                    settings.operator_po_token.get_secret_value()
+                    if settings.operator_po_token
+                    else None
+                ),
                 allow_non_standard_ports=settings.allow_non_standard_ports,
                 download_timeout_seconds=settings.download_timeout_seconds,
                 concurrent_fragments=settings.ytdlp_concurrent_fragments,

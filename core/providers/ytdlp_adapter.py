@@ -30,6 +30,7 @@ from core.providers.webpage_fallback import (
     get_shared_http_client,
     is_pin_shortlink,
     is_pinterest_url,
+    is_youtube_url,
 )
 from core.security.cookies import resolve_operator_cookies_path
 from core.security.ssrf import SSRFError, validate_redirect_hop, validate_url, verify_pinned_ip
@@ -79,6 +80,12 @@ _LOGIN_OR_PRIVATE_MARKERS = (
     "cookies are needed",
 )
 
+_YOUTUBE_BOT_CHECK_MARKERS = (
+    "confirm you're not a bot",
+    "confirm you\u2019re not a bot",
+    "confirm you are not a bot",
+)
+
 _HTTP_AUTH_STATUS_MARKERS = (
     "http error 403",
     "http error 401",
@@ -88,6 +95,7 @@ _RESTRICTED_MARKERS = (
     *_DRM_MARKERS,
     *_GEO_MARKERS,
     *_LOGIN_OR_PRIVATE_MARKERS,
+    *_YOUTUBE_BOT_CHECK_MARKERS,
     *_HTTP_AUTH_STATUS_MARKERS,
 )
 
@@ -177,16 +185,45 @@ def _build_impersonate_opts(base_opts: dict[str, Any], target: Any) -> dict[str,
     return imp_opts
 
 
+def is_youtube_bot_check_error(exc: Exception) -> bool:
+    """Return True when yt-dlp failed on YouTube's bot-verification challenge."""
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _YOUTUBE_BOT_CHECK_MARKERS):
+        return True
+    return "[youtube]" in msg and "sign in" in msg and "bot" in msg
+
+
 def is_transient_range_or_conn_error(exc: Exception) -> bool:
     """Return True for chunked-range, reset, fragment, stall, or timeout download errors."""
     if isinstance(exc, (TimeoutError, ConnectionResetError)):
         return True
-    if is_cloudflare_or_bot_403_error(exc):
+    if is_cloudflare_or_bot_403_error(exc) or is_youtube_bot_check_error(exc):
         return False
     msg = str(exc).lower()
     if any(marker in msg for marker in _RESTRICTED_MARKERS):
         return False
     return any(marker in msg for marker in _TRANSIENT_RANGE_CONN_MARKERS)
+
+
+def _format_po_token_arg(token: str) -> str:
+    cleaned = token.strip()
+    if "+" in cleaned:
+        return cleaned
+    return f"web.gvs+{cleaned}"
+
+
+def _build_youtube_client_fallback_opts(base_opts: dict[str, Any]) -> dict[str, Any]:
+    """Build YouTube fallback options trying alternate player clients without failing on cookies."""
+    fallback_opts = dict(base_opts)
+    existing_args = dict(fallback_opts.get("extractor_args") or {})
+    yt_args = dict(existing_args.get("youtube") or {})
+    yt_args["player_client"] = ["android_vr", "tv"]
+    existing_args["youtube"] = yt_args
+    fallback_opts["extractor_args"] = existing_args
+    fallback_opts.pop("http_chunk_size", None)
+    fallback_opts.pop("external_downloader", None)
+    fallback_opts.pop("external_downloader_args", None)
+    return fallback_opts
 
 
 def _clean_partial_files(workspace_dir: Path) -> None:
@@ -263,8 +300,22 @@ def _classify_ytdlp_error(
     exc: Exception,
     *,
     cloudflare_challenged: bool = False,
+    cookies_configured: bool = False,
 ) -> MediaSaveoError:
     msg = str(exc).lower()
+    if is_youtube_bot_check_error(exc):
+        user_msg = (
+            "YouTube requested fresh bot verification for this video. "
+            "Please try another link or try again later."
+            if cookies_configured
+            else "YouTube requested automated bot verification for the server IP. "
+            "Please try another link or configure operator cookies on the server."
+        )
+        return MediaSaveoError(
+            ErrorCode.ACCESS_RESTRICTED,
+            str(exc),
+            user_message=user_msg,
+        )
     if is_cloudflare_or_bot_403_error(exc) or (
         cloudflare_challenged and ("http error 403" in msg or "403: forbidden" in msg)
     ):
@@ -321,6 +372,7 @@ class YtDlpAdapter(BaseProviderAdapter):
         self,
         *,
         operator_cookies_path: Path | None = None,
+        operator_po_token: str | None = None,
         allow_non_standard_ports: bool = False,
         discover_timeout_seconds: int = 45,
         download_timeout_seconds: int = 900,
@@ -329,6 +381,8 @@ class YtDlpAdapter(BaseProviderAdapter):
         external_downloader: str | None = "auto",
     ) -> None:
         self._operator_cookies_path = operator_cookies_path
+        cleaned_po = operator_po_token.strip() if operator_po_token else ""
+        self._operator_po_token: str | None = cleaned_po or None
         self._allow_non_standard_ports = allow_non_standard_ports
         self._discover_timeout = discover_timeout_seconds
         self._download_timeout = download_timeout_seconds
@@ -375,6 +429,10 @@ class YtDlpAdapter(BaseProviderAdapter):
         )
         if cookies_file is not None:
             opts["cookiefile"] = str(cookies_file)
+        if self._operator_po_token is not None:
+            opts["extractor_args"] = {
+                "youtube": {"po_token": [_format_po_token_arg(self._operator_po_token)]}
+            }
         return opts
 
     def _extract_info_sync(self, url: str, opts: dict[str, Any]) -> dict[str, Any]:
@@ -470,8 +528,35 @@ class YtDlpAdapter(BaseProviderAdapter):
         except TimeoutError as exc:
             raise MediaSaveoError(ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out.") from exc
         except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as exc:
+            cookies_active = "cookiefile" in opts
+            if is_youtube_bot_check_error(exc) and (
+                is_youtube_url(target_url) or is_youtube_url(url)
+            ):
+                logger.warning(
+                    "ytdlp_youtube_bot_check",
+                    stage="discovery",
+                    cookies_configured=cookies_active,
+                    has_po_token=self._operator_po_token is not None,
+                    hint=(
+                        "Configure valid Netscape OPERATOR_COOKIES_PATH (and optional "
+                        "OPERATOR_PO_TOKEN) if YouTube datacenter bot verification persists."
+                    ),
+                )
+                yt_fallback_opts = _build_youtube_client_fallback_opts(opts)
+                try:
+                    info = await asyncio.wait_for(
+                        asyncio.to_thread(self._extract_info_sync, target_url, yt_fallback_opts),
+                        timeout=self._discover_timeout,
+                    )
+                except TimeoutError as yt_to_exc:
+                    raise MediaSaveoError(
+                        ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out."
+                    ) from yt_to_exc
+                except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as yt_exc:
+                    exc = yt_exc
+
             cloudflare_challenged = is_cloudflare_or_bot_403_error(exc)
-            if cloudflare_challenged:
+            if not info and cloudflare_challenged:
                 impersonate_target = resolve_impersonate_target()
                 if impersonate_target is not None:
                     logger.warning(
@@ -497,6 +582,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                 classified = _classify_ytdlp_error(
                     exc,
                     cloudflare_challenged=cloudflare_challenged,
+                    cookies_configured=cookies_active,
                 )
                 if (is_pinterest_url(target_url) or cloudflare_challenged) and classified.code in {
                     ErrorCode.ACCESS_RESTRICTED,
@@ -807,6 +893,40 @@ class YtDlpAdapter(BaseProviderAdapter):
         try:
             downloaded_path = await _execute_attempt(opts)
         except (TimeoutError, yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as exc:
+            cookies_active = "cookiefile" in opts
+            if isinstance(
+                exc, (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError)
+            ) and is_youtube_bot_check_error(exc):
+                logger.warning(
+                    "ytdlp_youtube_bot_check",
+                    job_id=request.job_id,
+                    stage="download",
+                    cookies_configured=cookies_active,
+                    has_po_token=self._operator_po_token is not None,
+                    hint=(
+                        "Configure valid Netscape OPERATOR_COOKIES_PATH (and optional "
+                        "OPERATOR_PO_TOKEN) if YouTube datacenter bot verification persists."
+                    ),
+                )
+                _clean_partial_files(workspace_dir)
+                yt_fallback_opts = _build_youtube_client_fallback_opts(opts)
+                try:
+                    downloaded_path = await _execute_attempt(yt_fallback_opts)
+                    if downloaded_path.stat().st_size > request.max_file_size_bytes:
+                        raise MediaSaveoError(
+                            ErrorCode.FILE_TOO_LARGE, "Downloaded file exceeds max size limit."
+                        )
+                    return downloaded_path
+                except TimeoutError as yt_to_exc:
+                    raise MediaSaveoError(
+                        ErrorCode.JOB_TIMEOUT, "Media download timed out."
+                    ) from yt_to_exc
+                except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as yt_dl_exc:
+                    raise _classify_ytdlp_error(
+                        yt_dl_exc,
+                        cookies_configured=cookies_active,
+                    ) from yt_dl_exc
+
             cloudflare_challenged = isinstance(
                 exc, (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError)
             ) and is_cloudflare_or_bot_403_error(exc)
@@ -835,6 +955,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                         raise _classify_ytdlp_error(
                             imp_dl_exc,
                             cloudflare_challenged=True,
+                            cookies_configured=cookies_active,
                         ) from imp_dl_exc
                 else:
                     logger.info(
@@ -874,7 +995,10 @@ class YtDlpAdapter(BaseProviderAdapter):
                         ) from fmt_to_exc
                     except yt_dlp.utils.DownloadError as fmt_dl_exc:
                         if not is_transient_range_or_conn_error(fmt_dl_exc):
-                            raise _classify_ytdlp_error(fmt_dl_exc) from fmt_dl_exc
+                            raise _classify_ytdlp_error(
+                                fmt_dl_exc,
+                                cookies_configured=cookies_active,
+                            ) from fmt_dl_exc
                         exc = fmt_dl_exc
 
             if not is_transient_range_or_conn_error(exc):
@@ -882,7 +1006,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                     raise MediaSaveoError(
                         ErrorCode.JOB_TIMEOUT, "Media download timed out."
                     ) from exc
-                raise _classify_ytdlp_error(exc) from exc
+                raise _classify_ytdlp_error(exc, cookies_configured=cookies_active) from exc
 
             logger.warning(
                 "ytdlp_range_or_conn_fallback",

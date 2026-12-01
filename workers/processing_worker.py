@@ -48,6 +48,7 @@ from core.providers.webpage_fallback import (
     discover_webpage_fallback,
     is_instagram_url,
     is_pinterest_url,
+    is_youtube_url,
     set_redirect_cache_redis,
 )
 from core.providers.ytdlp_adapter import (
@@ -65,6 +66,7 @@ from core.queue.job_queue import (
 )
 from core.queue.redis_client import close_redis_client, get_redis_client_from_settings
 from core.runtime import install_shutdown_signals
+from core.security.cookies import log_cookies_startup_status
 from database.repositories.cache_repo import MediaCacheRepository
 from database.repositories.job_repo import JobRepository
 from database.session import create_session_factory, create_warm_engine_from_settings
@@ -620,10 +622,12 @@ async def process_media_task(
                         download_ms += dl_ms_run
                         mux_ms += mux_ms_run
                         recovered = True
+                is_yt_source = is_youtube_url(item_source_url) or is_youtube_url(normalized_url)
                 allow_direct_fallback = (
                     not recovered
                     and task.direct_mode
                     and adapter.provider_id == "ytdlp"
+                    and not is_yt_source
                     and (
                         exc.code
                         in {
@@ -631,6 +635,7 @@ async def process_media_task(
                             ErrorCode.SOURCE_UNAVAILABLE,
                             ErrorCode.SOURCE_UNSUPPORTED,
                             ErrorCode.NO_MEDIA_FOUND,
+                            ErrorCode.PROCESSING_FAILED,
                         }
                         or (
                             exc.code == ErrorCode.ACCESS_RESTRICTED
@@ -884,6 +889,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
     """Run the media processing worker loop with bounded concurrency."""
     settings = get_settings()
     configure_logging(log_level=settings.log_level, log_format=settings.log_format)
+    log_cookies_startup_status(settings.operator_cookies_path, service_name="processing_worker")
 
     engine = await create_warm_engine_from_settings(settings)
     session_factory = create_session_factory(engine)
@@ -946,6 +952,11 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
             ),
             YtDlpAdapter(
                 operator_cookies_path=settings.operator_cookies_path,
+                operator_po_token=(
+                    settings.operator_po_token.get_secret_value()
+                    if settings.operator_po_token
+                    else None
+                ),
                 allow_non_standard_ports=settings.allow_non_standard_ports,
                 download_timeout_seconds=settings.download_timeout_seconds,
                 concurrent_fragments=settings.ytdlp_concurrent_fragments,

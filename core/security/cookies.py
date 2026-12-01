@@ -202,3 +202,33 @@ def resolve_operator_cookies_path(
             return None
 
     return cleaned
+
+
+def log_cookies_startup_status(
+    cookies_path: Path | str | None,
+    *,
+    service_name: str = "worker",
+) -> CookiesHealthStatus:
+    """Emit a clean one-time diagnostic summarizing OPERATOR_COOKIES_PATH health at startup."""
+    resolved = resolve_operator_cookies_path(cookies_path, require_valid_netscape=False)
+    health = validate_netscape_cookies_file(resolved if resolved is not None else None)
+    if cookies_path is not None and str(cookies_path).strip():
+        raw = str(cookies_path).strip().strip("'\"")
+        if raw:
+            health = validate_netscape_cookies_file(
+                Path(raw).expanduser() if raw.startswith("~") else Path(raw)
+            )
+    if health.status == "not_configured":
+        issue_key = ("__startup__", "not_configured")
+        if issue_key not in _WARNED_COOKIE_ISSUES:
+            _WARNED_COOKIE_ISSUES.add(issue_key)
+            logger.info(
+                "operator_cookies_not_configured",
+                service=service_name,
+                hint=(
+                    "OPERATOR_COOKIES_PATH is unset; public extraction works without cookies, "
+                    "while YouTube datacenter bot checks may require Netscape cookies.txt "
+                    "or OPERATOR_PO_TOKEN."
+                ),
+            )
+    return health

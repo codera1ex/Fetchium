@@ -217,6 +217,11 @@ async def run_bot() -> None:
             ),
             YtDlpAdapter(
                 operator_cookies_path=settings.operator_cookies_path,
+                operator_po_token=(
+                    settings.operator_po_token.get_secret_value()
+                    if settings.operator_po_token
+                    else None
+                ),
                 allow_non_standard_ports=settings.allow_non_standard_ports,
                 download_timeout_seconds=settings.download_timeout_seconds,
                 concurrent_fragments=settings.ytdlp_concurrent_fragments,

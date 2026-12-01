@@ -138,6 +138,15 @@ def is_instagram_url(url: str) -> bool:
     return host == "instagram.com" or host.endswith(".instagram.com")
 
 
+def is_youtube_url(url: str) -> bool:
+    """Return True when url points to YouTube (youtube.com, youtu.be, youtube-nocookie.com)."""
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    return any(
+        host == domain or host.endswith(f".{domain}")
+        for domain in ("youtube.com", "youtu.be", "youtube-nocookie.com")
+    )
+
+
 def extract_instagram_shortcode(url: str) -> str | None:
     """Extract the Instagram shortcode from /p/, /reel/, /reels/, or /tv/ URLs."""
     if not is_instagram_url(url):
