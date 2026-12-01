@@ -12,6 +12,7 @@ from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.ytdlp_adapter import (
     YtDlpAdapter,
     _classify_ytdlp_error,
+    _format_po_token_args,
     _YtdlpCallLogger,
     analyze_ytdlp_diagnostics,
     clear_ytdlp_js_diagnostic_cache,
@@ -574,3 +575,98 @@ async def test_ytdlp_youtube_n_challenge_sabr_and_storyboard_only_diagnostics(
     assert "storyboard" in dl_err.value.user_message.lower()
     assert "--list-formats" not in dl_err.value.user_message
     assert any(event == "ytdlp_youtube_extraction_diagnostics" for event, _ in warn_logs)
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_po_token_wiring_and_rotated_cookies_bot_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("core.providers.ytdlp_adapter.validate_url", AsyncMock(return_value=None))
+    monkeypatch.setattr("core.providers.ytdlp_adapter.shutil.which", lambda _name: None)
+
+    # 1. PO Token parsing & unset safety
+    assert _format_po_token_args(None) == []
+    assert _format_po_token_args("   ") == []
+    assert _format_po_token_args("rawPoTok123") == ["web.gvs+rawPoTok123"]
+    assert _format_po_token_args('"MWEB.GVS+tokA, tv+tokB"') == [
+        "mweb.gvs+tokA",
+        "tv.gvs+tokB",
+    ]
+    assert "extractor_args" not in YtDlpAdapter(operator_po_token=None)._base_ydl_opts()
+    assert "extractor_args" not in YtDlpAdapter(operator_po_token="  ")._base_ydl_opts()
+
+    # Logger scrubs invalid po_token values so secrets never hit logs
+    call_logger = _YtdlpCallLogger()
+    call_logger.warning(
+        'Invalid po_token configuration format. Expected "CLIENT.CONTEXT+PO_TOKEN", '
+        'got "SECRET_PO_TOKEN_999"'
+    )
+    assert "SECRET_PO_TOKEN_999" not in call_logger.warnings[0]
+    assert "<redacted>" in call_logger.warnings[0]
+
+    # 2. Rotated cookies + bot-check classification, non-leaking diagnostics, and cookie drop retry
+    cookies = tmp_path / "rotated_cookies.txt"
+    cookies.write_text(
+        ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tSID\tSECRET_SID_COOKIE\n",
+        encoding="utf-8",
+    )
+    warn_logs: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "core.providers.ytdlp_adapter.logger.warning",
+        lambda event, **kw: warn_logs.append((event, kw)),
+    )
+
+    rotated_warn = (
+        "[youtube] The provided YouTube account cookies are no longer valid. "
+        "They have likely been rotated in the browser as a security measure."
+    )
+    bot_err = yt_dlp.utils.DownloadError(
+        "ERROR: [youtube] kba70yIngds: Sign in to confirm you\u2019re not a bot."
+    )
+
+    attempts: list[dict[str, Any]] = []
+
+    def fake_extract_rotated(
+        _self: YtDlpAdapter, _url: str, opts: dict[str, Any]
+    ) -> dict[str, Any]:
+        attempts.append(dict(opts))
+        opts["logger"].warning(rotated_warn)
+        raise bot_err
+
+    monkeypatch.setattr(YtDlpAdapter, "_extract_info_sync", fake_extract_rotated)
+    adapter = YtDlpAdapter(
+        operator_cookies_path=cookies,
+        operator_po_token="web.gvs+SECRET_PO_TOK_VAL,mweb.gvs+SECRET_PO_MWEB",
+    )
+    base_opts = adapter._base_ydl_opts()
+    assert base_opts["extractor_args"]["youtube"]["po_token"] == [
+        "web.gvs+SECRET_PO_TOK_VAL",
+        "mweb.gvs+SECRET_PO_MWEB",
+    ]
+
+    with pytest.raises(MediaSaveoError) as exc_info:
+        await adapter.discover("https://www.youtube.com/watch?v=kba70yIngds")
+    assert exc_info.value.code == ErrorCode.ACCESS_RESTRICTED
+    assert "rotated" in exc_info.value.user_message.lower()
+    assert "OPERATOR_COOKIES_PATH" in exc_info.value.user_message
+    assert "OPERATOR_PO_TOKEN" in exc_info.value.user_message
+    assert "--cookies-from-browser" not in exc_info.value.user_message
+    assert len(attempts) == 2
+    assert "cookiefile" in attempts[0]
+    assert "cookiefile" not in attempts[1]
+    assert attempts[1]["extractor_args"]["youtube"]["player_client"] == ["android_vr", "tv"]
+    assert attempts[1]["extractor_args"]["youtube"]["po_token"] == [
+        "web.gvs+SECRET_PO_TOK_VAL",
+        "mweb.gvs+SECRET_PO_MWEB",
+    ]
+
+    diag_events = [
+        fields for event, fields in warn_logs if event == "ytdlp_youtube_extraction_diagnostics"
+    ]
+    bot_events = [fields for event, fields in warn_logs if event == "ytdlp_youtube_bot_check"]
+    assert diag_events and diag_events[0]["cookies_rotated"] is True
+    assert bot_events and bot_events[0]["cookies_rotated"] is True
+    assert bot_events[0]["has_po_token"] is True
+    assert all("SECRET_PO_TOK_VAL" not in str(fields) for _, fields in warn_logs)
+    assert all("SECRET_SID_COOKIE" not in str(fields) for _, fields in warn_logs)

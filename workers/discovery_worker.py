@@ -214,7 +214,10 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
     settings = get_settings()
     configure_logging(log_level=settings.log_level, log_format=settings.log_format)
     log_cookies_startup_status(settings.operator_cookies_path, service_name="discovery_worker")
-    log_ytdlp_js_startup_status(service_name="discovery_worker")
+    log_ytdlp_js_startup_status(
+        service_name="discovery_worker",
+        has_po_token=bool(settings.operator_po_token),
+    )
 
     engine = await create_warm_engine_from_settings(settings)
     session_factory = create_session_factory(engine)

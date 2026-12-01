@@ -134,6 +134,7 @@ _JS_RUNTIME_BINARIES: tuple[tuple[str, str], ...] = (
 )
 _LOGGED_JS_STARTUP_STATES: set[str] = set()
 _SCRUB_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s\"']+")
+_SCRUB_GOT_TOKEN_RE = re.compile(r'(got\s+")[^"]+(")', re.IGNORECASE)
 
 _N_CHALLENGE_MARKERS = (
     "n challenge solving failed",
@@ -145,6 +146,19 @@ _N_CHALLENGE_MARKERS = (
 _SABR_MARKERS = (
     "sabr-only streaming",
     "forcing sabr streaming",
+)
+_ROTATED_COOKIES_MARKERS = (
+    "cookies are no longer valid",
+    "rotated in the browser",
+    "export youtube cookies",
+)
+_PO_TOKEN_ISSUE_MARKERS = (
+    "invalid po_token configuration",
+    "po token should be a base64url-encoded string",
+    "po token required",
+    "unable to fetch gvs po token",
+    "unable to fetch player po token",
+    "missing a po token",
 )
 
 
@@ -181,11 +195,15 @@ def inspect_ytdlp_js_capabilities() -> YtdlpJsCapabilities:
     )
 
 
-def log_ytdlp_js_startup_status(*, service_name: str = "worker") -> YtdlpJsCapabilities:
+def log_ytdlp_js_startup_status(
+    *,
+    service_name: str = "worker",
+    has_po_token: bool = False,
+) -> YtdlpJsCapabilities:
     """Emit a once-per-process diagnostic summarizing yt-dlp JS runtime & EJS solver health."""
     caps = inspect_ytdlp_js_capabilities()
     if not caps.js_runtimes:
-        key = f"{service_name}:no_js_runtime:{caps.has_ejs_package}"
+        key = f"{service_name}:no_js_runtime:{caps.has_ejs_package}:{has_po_token}"
         if key not in _LOGGED_JS_STARTUP_STATES:
             _LOGGED_JS_STARTUP_STATES.add(key)
             logger.warning(
@@ -193,13 +211,14 @@ def log_ytdlp_js_startup_status(*, service_name: str = "worker") -> YtdlpJsCapab
                 service=service_name,
                 js_runtimes=[],
                 has_ejs_package=caps.has_ejs_package,
+                has_po_token=has_po_token,
                 hint=(
                     "Install Deno or Node.js (>=22) and yt-dlp[default] (yt-dlp-ejs) so "
                     "YouTube n-challenge solving does not fall back to storyboard-only responses."
                 ),
             )
     elif not caps.has_ejs_package:
-        key = f"{service_name}:missing_ejs:{','.join(caps.js_runtimes)}"
+        key = f"{service_name}:missing_ejs:{','.join(caps.js_runtimes)}:{has_po_token}"
         if key not in _LOGGED_JS_STARTUP_STATES:
             _LOGGED_JS_STARTUP_STATES.add(key)
             logger.warning(
@@ -207,6 +226,7 @@ def log_ytdlp_js_startup_status(*, service_name: str = "worker") -> YtdlpJsCapab
                 service=service_name,
                 js_runtimes=list(caps.js_runtimes),
                 has_ejs_package=False,
+                has_po_token=has_po_token,
                 remote_components=list(caps.remote_components),
                 hint=(
                     "Using remote EJS fallback because yt-dlp-ejs is not installed; "
@@ -214,7 +234,7 @@ def log_ytdlp_js_startup_status(*, service_name: str = "worker") -> YtdlpJsCapab
                 ),
             )
     else:
-        key = f"{service_name}:ready:{','.join(caps.js_runtimes)}"
+        key = f"{service_name}:ready:{','.join(caps.js_runtimes)}:{has_po_token}"
         if key not in _LOGGED_JS_STARTUP_STATES:
             _LOGGED_JS_STARTUP_STATES.add(key)
             logger.info(
@@ -222,6 +242,7 @@ def log_ytdlp_js_startup_status(*, service_name: str = "worker") -> YtdlpJsCapab
                 service=service_name,
                 js_runtimes=list(caps.js_runtimes),
                 has_ejs_package=True,
+                has_po_token=has_po_token,
             )
     return caps
 
@@ -234,10 +255,19 @@ class YtdlpDiagnosticSignals:
     sabr_only: bool = False
     images_only: bool = False
     storyboard_only: bool = False
+    cookies_rotated: bool = False
+    po_token_issue: bool = False
 
     @property
     def has_extraction_issue(self) -> bool:
-        return self.n_challenge_failed or self.sabr_only or self.images_only or self.storyboard_only
+        return (
+            self.n_challenge_failed
+            or self.sabr_only
+            or self.images_only
+            or self.storyboard_only
+            or self.cookies_rotated
+            or self.po_token_issue
+        )
 
 
 class _YtdlpCallLogger:
@@ -251,6 +281,7 @@ class _YtdlpCallLogger:
     @staticmethod
     def _scrub(message: Any) -> str:
         text = _SCRUB_QUERY_RE.sub(r"\1?...", str(message or "").strip())
+        text = _SCRUB_GOT_TOKEN_RE.sub(r"\1<redacted>\2", text)
         return text[:400]
 
     def debug(self, _message: Any) -> None:
@@ -271,7 +302,7 @@ def analyze_ytdlp_diagnostics(
     *,
     formats: Sequence[dict[str, Any]] | None = None,
 ) -> YtdlpDiagnosticSignals:
-    """Classify yt-dlp JS challenge, SABR streaming, and storyboard/images-only signals."""
+    """Classify yt-dlp JS challenge, SABR, rotated cookies, PO token, and storyboard signals."""
     combined = "\n".join([*warnings, *errors]).lower()
     n_challenge_failed = any(marker in combined for marker in _N_CHALLENGE_MARKERS) or (
         "js challenges" in combined and ("skipped" in combined or "failed" in combined)
@@ -281,11 +312,15 @@ def analyze_ytdlp_diagnostics(
     )
     storyboard_only = formats is not None and bool(formats) and is_storyboard_only_formats(formats)
     images_only = storyboard_only or ("only images are available" in combined)
+    cookies_rotated = any(marker in combined for marker in _ROTATED_COOKIES_MARKERS)
+    po_token_issue = any(marker in combined for marker in _PO_TOKEN_ISSUE_MARKERS)
     return YtdlpDiagnosticSignals(
         n_challenge_failed=n_challenge_failed,
         sabr_only=sabr_only,
         images_only=images_only,
         storyboard_only=storyboard_only,
+        cookies_rotated=cookies_rotated,
+        po_token_issue=po_token_issue,
     )
 
 
@@ -379,18 +414,39 @@ def is_transient_range_or_conn_error(exc: Exception) -> bool:
 def _format_po_token_arg(token: str) -> str:
     cleaned = token.strip()
     if "+" in cleaned:
-        return cleaned
+        client_part, _, token_part = cleaned.partition("+")
+        if "." not in client_part:
+            return f"{client_part.lower()}.gvs+{token_part}"
+        return f"{client_part.lower()}+{token_part}"
     return f"web.gvs+{cleaned}"
 
 
-def _build_youtube_client_fallback_opts(base_opts: dict[str, Any]) -> dict[str, Any]:
-    """Build YouTube fallback options trying alternate player clients without failing on cookies."""
+def _format_po_token_args(raw_token: str | None) -> list[str]:
+    """Parse one or more PO Token specs from OPERATOR_PO_TOKEN cleanly."""
+    if not raw_token:
+        return []
+    cleaned = raw_token.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return []
+    return [_format_po_token_arg(part) for part in re.split(r"[\s,;]+", cleaned) if part.strip()]
+
+
+def _build_youtube_client_fallback_opts(
+    base_opts: dict[str, Any],
+    *,
+    drop_cookies: bool = False,
+) -> dict[str, Any]:
+    """Build YouTube fallback options trying alternate player clients cleanly."""
     fallback_opts = dict(base_opts)
     existing_args = dict(fallback_opts.get("extractor_args") or {})
     yt_args = dict(existing_args.get("youtube") or {})
     yt_args["player_client"] = ["android_vr", "tv"]
     existing_args["youtube"] = yt_args
     fallback_opts["extractor_args"] = existing_args
+    if drop_cookies:
+        fallback_opts.pop("cookiefile", None)
     fallback_opts.pop("http_chunk_size", None)
     fallback_opts.pop("external_downloader", None)
     fallback_opts.pop("external_downloader_args", None)
@@ -478,7 +534,14 @@ def _classify_ytdlp_error(
     msg = str(exc).lower()
     diag = diagnostics or analyze_ytdlp_diagnostics((), (str(exc),))
     if is_youtube_bot_check_error(exc):
-        if cookies_configured:
+        if diag.cookies_rotated:
+            user_msg = (
+                "YouTube datacenter/server bot verification rejected the server cookies because "
+                "YouTube rotated or invalidated the session. Re-export fresh Netscape cookies from "
+                "an isolated private session (OPERATOR_COOKIES_PATH) or configure a valid PO token "
+                "(OPERATOR_PO_TOKEN) on the server."
+            )
+        elif cookies_configured:
             user_msg = (
                 "YouTube datacenter/server bot verification blocked extraction even with "
                 "configured server cookies. A refreshed operator cookie file "
@@ -648,10 +711,9 @@ class YtDlpAdapter(BaseProviderAdapter):
             opts["js_runtimes"] = {rt: {} for rt in js_caps.js_runtimes}
         if js_caps.remote_components:
             opts["remote_components"] = list(js_caps.remote_components)
-        if self._operator_po_token is not None:
-            opts["extractor_args"] = {
-                "youtube": {"po_token": [_format_po_token_arg(self._operator_po_token)]}
-            }
+        po_tokens = _format_po_token_args(self._operator_po_token)
+        if po_tokens:
+            opts["extractor_args"] = {"youtube": {"po_token": po_tokens}}
         return opts
 
     def _log_extraction_diagnostics(
@@ -663,12 +725,21 @@ class YtDlpAdapter(BaseProviderAdapter):
         cookies_status: str,
         job_id: str | None = None,
     ) -> None:
-        """Emit structured diagnostics for JS n-challenge, SABR, or storyboard-only responses."""
+        """Emit structured diagnostics for JS n-challenge, SABR, rotated cookies, or PO token."""
         if not diagnostics.has_extraction_issue:
             return
         js_caps = inspect_ytdlp_js_capabilities()
         extra: dict[str, object] = {"job_id": job_id} if job_id is not None else {}
-        if diagnostics.n_challenge_failed:
+        if diagnostics.cookies_rotated:
+            hint = (
+                "YouTube reported rotated/invalidated account cookies; re-export cookies from a "
+                "fresh incognito/private browser session and/or configure OPERATOR_PO_TOKEN."
+            )
+        elif diagnostics.po_token_issue:
+            hint = (
+                "Check OPERATOR_PO_TOKEN format (CLIENT.CONTEXT+TOKEN or bare base64url GVS token)."
+            )
+        elif diagnostics.n_challenge_failed:
             hint = (
                 "Install Node.js (>=22) or Deno and yt-dlp[default] (yt-dlp-ejs) so YouTube "
                 "n-challenge JS decoding succeeds cleanly."
@@ -687,11 +758,13 @@ class YtDlpAdapter(BaseProviderAdapter):
             sabr_only=diagnostics.sabr_only,
             images_only=diagnostics.images_only,
             storyboard_only=diagnostics.storyboard_only,
+            cookies_rotated=diagnostics.cookies_rotated,
+            po_token_issue=diagnostics.po_token_issue,
             js_runtimes=list(js_caps.js_runtimes),
             has_ejs_package=js_caps.has_ejs_package,
             cookies_configured=cookies_configured,
             cookies_status=cookies_status,
-            has_po_token=self._operator_po_token is not None,
+            has_po_token=bool(self._operator_po_token),
             hint=hint,
             **extra,
         )
@@ -880,14 +953,20 @@ class YtDlpAdapter(BaseProviderAdapter):
                     stage="discovery",
                     cookies_configured=cookies_active,
                     cookies_status=cookies_status,
+                    cookies_rotated=diagnostics.cookies_rotated,
+                    po_token_issue=diagnostics.po_token_issue,
                     has_po_token=self._operator_po_token is not None,
                     hint=(
-                        "Configure valid Netscape OPERATOR_COOKIES_PATH (and optional "
-                        "OPERATOR_PO_TOKEN) if YouTube datacenter bot verification persists."
+                        "Configure valid Netscape OPERATOR_COOKIES_PATH (from an isolated private "
+                        "session) and OPERATOR_PO_TOKEN if YouTube datacenter bot verification "
+                        "persists."
                     ),
                 )
                 fb_logger = _YtdlpCallLogger()
-                yt_fallback_opts = _build_youtube_client_fallback_opts(opts)
+                yt_fallback_opts = _build_youtube_client_fallback_opts(
+                    opts,
+                    drop_cookies=diagnostics.cookies_rotated,
+                )
                 yt_fallback_opts["logger"] = fb_logger
                 try:
                     info = await asyncio.wait_for(
@@ -1307,15 +1386,21 @@ class YtDlpAdapter(BaseProviderAdapter):
                     stage="download",
                     cookies_configured=cookies_active,
                     cookies_status=cookies_status,
+                    cookies_rotated=diagnostics.cookies_rotated,
+                    po_token_issue=diagnostics.po_token_issue,
                     has_po_token=self._operator_po_token is not None,
                     hint=(
-                        "Configure valid Netscape OPERATOR_COOKIES_PATH (and optional "
-                        "OPERATOR_PO_TOKEN) if YouTube datacenter bot verification persists."
+                        "Configure valid Netscape OPERATOR_COOKIES_PATH (from an isolated private "
+                        "session) and OPERATOR_PO_TOKEN if YouTube datacenter bot verification "
+                        "persists."
                     ),
                 )
                 _clean_partial_files(workspace_dir)
                 fb_logger = _YtdlpCallLogger()
-                yt_fallback_opts = _build_youtube_client_fallback_opts(opts)
+                yt_fallback_opts = _build_youtube_client_fallback_opts(
+                    opts,
+                    drop_cookies=diagnostics.cookies_rotated,
+                )
                 yt_fallback_opts["logger"] = fb_logger
                 try:
                     downloaded_path = await _execute_attempt(yt_fallback_opts)

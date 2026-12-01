@@ -194,7 +194,7 @@ async def run_bot() -> None:
     settings = get_settings()
     configure_logging(log_level=settings.log_level, log_format=settings.log_format)
     log_cookies_startup_status(settings.operator_cookies_path, service_name="bot")
-    log_ytdlp_js_startup_status(service_name="bot")
+    log_ytdlp_js_startup_status(service_name="bot", has_po_token=bool(settings.operator_po_token))
     logger = get_logger("bot.main")
 
     engine = await create_warm_engine_from_settings(settings)
