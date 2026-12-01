@@ -38,20 +38,27 @@ _DEFAULT_EXPAND_SHORT_URL_SAFELY = expand_short_url_safely
 logger = get_logger("core.providers.ytdlp")
 
 _RESTRICTED_MARKERS = (
-    "drm",
+    "drm protected",
+    "is drm",
+    "has drm",
     "widevine",
     "fairplay",
+    "playready",
     "private video",
+    "this video is private",
     "sign in",
-    "login",
+    "log in to",
+    "login required",
     "members-only",
     "members only",
     "subscription",
     "paywall",
-    "cookies",
+    "use --cookies",
+    "cookies are needed",
     "geo-restricted",
     "not available in your country",
     "http error 403",
+    "http error 401",
 )
 
 
@@ -218,6 +225,7 @@ class YtDlpAdapter(BaseProviderAdapter):
             "no_color": True,
             "restrictfilenames": True,
             "nopart": True,
+            "continuedl": False,
             "overwrites": True,
             "socket_timeout": 8,
             "retries": 2,
@@ -598,9 +606,10 @@ class YtDlpAdapter(BaseProviderAdapter):
             else _sanitize_video_format_selector(request.selected_format.format_id)
         )
         is_hls_req = _is_hls_format_selector(req_fmt)
+        is_pin_source = is_pinterest_url(download_url) or is_pinterest_url(request.source_url)
         opts = self._base_ydl_opts()
         opts["http_headers"] = build_request_headers(download_url)
-        if is_hls_req:
+        if is_hls_req or is_pin_source:
             opts.pop("http_chunk_size", None)
         opts.update(
             {
@@ -614,7 +623,7 @@ class YtDlpAdapter(BaseProviderAdapter):
             opts["merge_output_format"] = "mp4"
 
         ext_dl = resolve_external_downloader(self._external_downloader)
-        if ext_dl == "aria2c" and "+" not in req_fmt and not is_hls_req:
+        if ext_dl == "aria2c" and "+" not in req_fmt and not is_hls_req and not is_pin_source:
             opts["external_downloader"] = "aria2c"
             opts["external_downloader_args"] = {
                 "default": [
@@ -705,17 +714,31 @@ class YtDlpAdapter(BaseProviderAdapter):
                 else f"{req_fmt}/{DEFAULT_720P_FORMAT_SELECTOR}"
             )
 
-            def _build_retry_opts(*, hls_ffmpeg: bool = False) -> dict[str, Any]:
+            initial_err_lower = str(exc).lower()
+
+            def _build_retry_opts(
+                *,
+                hls_ffmpeg: bool = False,
+                err_lower: str = initial_err_lower,
+            ) -> dict[str, Any]:
                 retry_opts = self._base_ydl_opts()
                 retry_opts["http_headers"] = build_request_headers(download_url)
                 retry_opts.pop("http_chunk_size", None)
                 retry_opts.pop("external_downloader", None)
                 retry_opts.pop("external_downloader_args", None)
+                retry_fmt = fallback_fmt
+                if (
+                    hls_ffmpeg
+                    and not request.selected_format.is_audio_only
+                    and not retry_fmt.endswith("/best")
+                ):
+                    retry_fmt = f"{retry_fmt}/best"
                 retry_opts.update(
                     {
                         "concurrent_fragment_downloads": 1,
                         "nopart": True,
-                        "format": fallback_fmt,
+                        "continuedl": False,
+                        "format": retry_fmt,
                         "outtmpl": str(workspace_dir / "%(id)s.%(ext)s"),
                         "max_filesize": request.max_file_size_bytes,
                         "progress_hooks": [_hook],
@@ -725,7 +748,14 @@ class YtDlpAdapter(BaseProviderAdapter):
                     retry_opts["merge_output_format"] = "mp4"
                 if hls_ffmpeg:
                     retry_opts["hls_prefer_native"] = False
-                    retry_opts["external_downloader"] = {"m3u8": "ffmpeg"}
+                    if is_hls_req or "hls" in err_lower or "m3u8" in err_lower:
+                        retry_opts["external_downloader"] = {"m3u8": "ffmpeg"}
+                    else:
+                        retry_opts["external_downloader"] = {
+                            "m3u8": "ffmpeg",
+                            "http": "ffmpeg",
+                            "https": "ffmpeg",
+                        }
                 return retry_opts
 
             try:
@@ -738,6 +768,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                         ) from retry_exc
                     raise _classify_ytdlp_error(retry_exc) from retry_exc
 
+                retry_err_lower = str(retry_exc).lower()
                 logger.warning(
                     "ytdlp_hls_ffmpeg_fallback",
                     job_id=request.job_id,
@@ -745,13 +776,23 @@ class YtDlpAdapter(BaseProviderAdapter):
                 )
                 _clean_partial_files(workspace_dir)
                 try:
-                    downloaded_path = await _execute_attempt(_build_retry_opts(hls_ffmpeg=True))
+                    downloaded_path = await _execute_attempt(
+                        _build_retry_opts(hls_ffmpeg=True, err_lower=retry_err_lower)
+                    )
                 except TimeoutError as hls_exc:
                     raise MediaSaveoError(
                         ErrorCode.JOB_TIMEOUT, "Media download timed out."
                     ) from hls_exc
                 except yt_dlp.utils.DownloadError as hls_exc:
-                    raise _classify_ytdlp_error(hls_exc) from hls_exc
+                    direct_recovered = await self._try_download_from_extracted_info(
+                        download_url=download_url,
+                        request=request,
+                        workspace_dir=workspace_dir,
+                        progress_cb=progress_cb,
+                    )
+                    if direct_recovered is None:
+                        raise _classify_ytdlp_error(hls_exc) from hls_exc
+                    downloaded_path = direct_recovered
 
         if downloaded_path.stat().st_size > request.max_file_size_bytes:
             raise MediaSaveoError(
@@ -759,3 +800,87 @@ class YtDlpAdapter(BaseProviderAdapter):
             )
 
         return downloaded_path
+
+    async def _try_download_from_extracted_info(
+        self,
+        *,
+        download_url: str,
+        request: ProcessingRequest,
+        workspace_dir: Path,
+        progress_cb: ProgressCallback | None = None,
+    ) -> Path | None:
+        """Last-resort plain HTTP GET on best progressive stream URL when yt-dlp Range fails."""
+        extract_opts = self._base_ydl_opts()
+        extract_opts["http_headers"] = build_request_headers(download_url)
+        extract_opts.update({"skip_download": True, "noplaylist": True})
+        try:
+            info = await asyncio.wait_for(
+                asyncio.to_thread(self._extract_info_sync, download_url, extract_opts),
+                timeout=min(20, self._discover_timeout),
+            )
+        except Exception:
+            return None
+
+        if not isinstance(info, dict):
+            return None
+        formats = info.get("formats")
+        candidates: list[dict[str, Any]] = (
+            [f for f in formats if isinstance(f, dict)] if isinstance(formats, list) else []
+        )
+        direct_candidates: list[dict[str, Any]] = []
+        for f in candidates:
+            u = f.get("url")
+            proto = str(f.get("protocol") or "").lower()
+            if not isinstance(u, str) or not u.startswith(("http://", "https://")):
+                continue
+            if "m3u8" in proto or _is_hls_format_selector(u):
+                continue
+            vcodec = str(f.get("vcodec") or "none").lower()
+            acodec = str(f.get("acodec") or "none").lower()
+            if request.selected_format.is_audio_only:
+                if acodec == "none":
+                    continue
+            elif vcodec == "none":
+                continue
+            direct_candidates.append(f)
+
+        if not direct_candidates:
+            top_url = info.get("url")
+            if (
+                isinstance(top_url, str)
+                and top_url.startswith(("http://", "https://"))
+                and not _is_hls_format_selector(top_url)
+            ):
+                direct_candidates = [
+                    {
+                        "url": top_url,
+                        "ext": info.get("ext") or request.selected_format.ext or "mp4",
+                        "height": info.get("height") or 0,
+                    }
+                ]
+
+        if not direct_candidates:
+            return None
+
+        direct_candidates.sort(
+            key=lambda f: (
+                int(str(f.get("acodec") or "none").lower() != "none"),
+                int(f.get("height") or 0),
+                float(f.get("tbr") or 0.0),
+            ),
+            reverse=True,
+        )
+        chosen = direct_candidates[0]
+        chosen_fmt = request.selected_format.model_copy(
+            update={
+                "direct_url": str(chosen["url"]),
+                "needs_merge": False,
+                "ext": str(chosen.get("ext") or request.selected_format.ext or "mp4"),
+            }
+        )
+        stream_req = request.model_copy(update={"selected_format": chosen_fmt})
+        return await self._try_download_direct_stream(
+            stream_req,
+            workspace_dir,
+            progress_cb=progress_cb,
+        )

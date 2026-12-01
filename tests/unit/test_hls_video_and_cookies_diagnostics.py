@@ -297,3 +297,206 @@ def test_missing_cookies_logs_clear_diagnostic_once(
     assert "OPERATOR_COOKIES_PATH" in str(fields["hint"])
     assert len(debug_calls) == 1
     clear_cookies_warning_cache()
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_pinterest_range_conflict_recovers_via_plain_http_stream(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("core.providers.ytdlp_adapter.validate_url", AsyncMock(return_value=None))
+    monkeypatch.setattr("core.providers.ytdlp_adapter.shutil.which", lambda _name: None)
+
+    attempts: list[dict[str, object]] = []
+
+    def fake_download_always_range_conflict(
+        _self: YtDlpAdapter,
+        _url: str,
+        opts: dict[str, object],
+    ) -> Path:
+        attempts.append(dict(opts))
+        raise yt_dlp.utils.DownloadError("Conflicting range. (start=876 > end=875)")
+
+    def fake_extract_info(
+        _self: YtDlpAdapter,
+        _url: str,
+        _opts: dict[str, object],
+    ) -> dict[str, object]:
+        return {
+            "id": "pin123",
+            "formats": [
+                {
+                    "url": "https://v1.pinimg.com/videos/mc/720p/pin123.mp4",
+                    "ext": "mp4",
+                    "vcodec": "h264",
+                    "acodec": "aac",
+                    "height": 720,
+                    "protocol": "https",
+                }
+            ],
+        }
+
+    recovered_path = tmp_path / "direct_stream.mp4"
+
+    async def fake_direct_stream(
+        _self: YtDlpAdapter,
+        req: ProcessingRequest,
+        workspace_dir: Path,
+        progress_cb: object = None,
+    ) -> Path | None:
+        _ = (workspace_dir, progress_cb)
+        if not req.selected_format.direct_url:
+            return None
+        assert req.selected_format.direct_url == "https://v1.pinimg.com/videos/mc/720p/pin123.mp4"
+        recovered_path.write_bytes(b"clean-pinterest-mp4")
+        return recovered_path
+
+    monkeypatch.setattr(YtDlpAdapter, "_download_sync", fake_download_always_range_conflict)
+    monkeypatch.setattr(YtDlpAdapter, "_extract_info_sync", fake_extract_info)
+    monkeypatch.setattr(YtDlpAdapter, "_try_download_direct_stream", fake_direct_stream)
+
+    adapter = YtDlpAdapter(concurrent_fragments=6, http_chunk_size=10_485_760)
+    req = ProcessingRequest(
+        job_id="job-pin-range-http",
+        provider_id="ytdlp",
+        source_url="https://www.pinterest.com/pin/123456/",
+        selected_format=MediaFormat(
+            format_id="bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
+            format_signature="mp4_720p",
+            label="720p MP4",
+            ext="mp4",
+            output_kind=OutputKind.VIDEO_MP4,
+        ),
+    )
+
+    out = await adapter.download(req, tmp_path)
+    assert out == recovered_path
+    assert len(attempts) == 3
+    assert "http_chunk_size" not in attempts[0]
+    assert attempts[0]["continuedl"] is False
+
+
+@pytest.mark.asyncio
+async def test_processing_worker_direct_mode_falls_back_to_webpage_media_when_ytdlp_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.contracts.media import DiscoveryCountKind, DiscoveryResult, MediaItem
+    from core.queue.job_queue import ProcessingTask
+
+    job_id = uuid4()
+    queue = MagicMock()
+    queue.is_cancelled = AsyncMock(return_value=False)
+    queue.publish_progress = AsyncMock()
+    queue.release_user_slot = AsyncMock()
+
+    ytdlp_adapter = MagicMock()
+    ytdlp_adapter.provider_id = "ytdlp"
+    ytdlp_adapter.download = AsyncMock(
+        side_effect=MediaSaveoError(ErrorCode.SOURCE_UNSUPPORTED, "Unsupported URL")
+    )
+
+    gallery_adapter = MagicMock()
+    gallery_adapter.provider_id = "gallery_dl"
+    gallery_adapter.discover = AsyncMock(
+        side_effect=MediaSaveoError(ErrorCode.SOURCE_UNSUPPORTED, "No suitable extractor")
+    )
+
+    direct_file = tmp_path / "fallback.mp4"
+
+    async def fake_direct_download(
+        _req: ProcessingRequest,
+        workspace_dir: Path,
+        progress_cb: object = None,
+    ) -> Path:
+        _ = progress_cb
+        out = workspace_dir / "fallback.mp4"
+        out.write_bytes(b"mp4-fallback-bytes")
+        return out
+
+    direct_adapter = MagicMock()
+    direct_adapter.provider_id = "direct_media"
+    direct_adapter.download = AsyncMock(side_effect=fake_direct_download)
+
+    registry = MagicMock()
+    registry.resolve.return_value = ytdlp_adapter
+    registry.get_by_id.side_effect = lambda pid: {
+        "ytdlp": ytdlp_adapter,
+        "gallery_dl": gallery_adapter,
+        "direct_media": direct_adapter,
+    }[pid]
+
+    async def fake_webpage_fallback(_url: str) -> DiscoveryResult:
+        return DiscoveryResult(
+            provider_id="direct_media",
+            normalized_url="https://example.com/post/42",
+            url_hash="f" * 64,
+            count_kind=DiscoveryCountKind.SINGLE,
+            items=[
+                MediaItem(
+                    item_index=0,
+                    title="Embedded Clip",
+                    source_url="https://cdn.example.com/embed.mp4",
+                    webpage_url="https://example.com/post/42",
+                    formats=[
+                        MediaFormat(
+                            format_id="direct_video",
+                            format_signature="mp4_720p",
+                            label="MP4 Video",
+                            ext="mp4",
+                            output_kind=OutputKind.VIDEO_MP4,
+                            direct_url="https://cdn.example.com/embed.mp4",
+                        )
+                    ],
+                )
+            ],
+            total_available_count=1,
+        )
+
+    monkeypatch.setattr(
+        "workers.processing_worker.discover_webpage_fallback", fake_webpage_fallback
+    )
+
+    processor = MagicMock()
+    processor.process = AsyncMock(
+        return_value=ProcessedOutput(
+            file_path=direct_file,
+            output_kind=OutputKind.VIDEO_MP4,
+            file_size_bytes=18,
+            duration_seconds=5,
+            width=720,
+            height=1280,
+            audio_codec="aac",
+        )
+    )
+    direct_file.write_bytes(b"mp4-fallback-bytes")
+
+    delivery_router = MagicMock(spec=HybridDeliveryRouter)
+    delivery_router.try_deliver_cached = AsyncMock(return_value=None)
+    delivery_router.deliver_file = AsyncMock(
+        return_value=SimpleNamespace(via="bot_api", delivered_message_ids=(902,))
+    )
+
+    await process_media_task(
+        ProcessingTask(
+            job_id=str(job_id),
+            user_id=77,
+            chat_id=77,
+            status_message_id=15,
+            item_index=0,
+            format_signature="mp4_720p",
+            direct_mode=True,
+            source_url="https://example.com/post/42",
+            url_hash="f" * 64,
+        ),
+        job_repo=MagicMock(),
+        queue=queue,
+        registry=registry,
+        processor=processor,
+        delivery_router=delivery_router,
+        temp_root=tmp_path,
+        max_file_size_bytes=50_000_000,
+    )
+
+    direct_adapter.download.assert_awaited_once()
+    delivery_router.deliver_file.assert_awaited_once()

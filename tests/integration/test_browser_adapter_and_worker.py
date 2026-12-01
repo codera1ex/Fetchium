@@ -11,7 +11,7 @@ import pytest
 
 from core.contracts.media import DiscoveryCountKind
 from core.errors.taxonomy import ErrorCode, MediaSaveoError
-from core.providers.browser_adapter import BrowserDiscoveryAdapter
+from core.providers.browser_adapter import BrowserDiscoveryAdapter, _detect_drm_or_login
 from core.queue.job_queue import DiscoveryTask
 from workers.browser_worker import process_browser_discovery_task
 
@@ -205,3 +205,93 @@ async def test_browser_worker_respects_cancellation_and_persists_results() -> No
     assert res is None
     job_repo.purge_job.assert_awaited_once_with(job_id=job_uuid)
     queue.purge_job_artifacts.assert_awaited_once_with(job_id=str(job_uuid), keep_cancel_flag=False)
+
+
+@pytest.mark.asyncio
+async def test_browser_drm_detection_ignores_prose_and_flags_encrypted_manifests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_validate(url: str, **_kwargs: object) -> None:
+        _ = url
+
+    monkeypatch.setattr("core.providers.browser_adapter.validate_url", fake_validate)
+
+    # 1. Body prose mentioning Widevine/PlayReady/FairPlay/paywall or a .js helper is NOT DRM
+    assert (
+        _detect_drm_or_login(
+            [],
+            "Learn how Widevine, PlayReady, FairPlay and paywall subscriptions work.",
+            has_playable_media=False,
+        )
+        is False
+    )
+
+    page_public = _FakePage(
+        dom_payload={
+            "videos": [
+                {
+                    "url": "https://cdn.example.com/public.mp4",
+                    "title": "Public Video",
+                    "duration": 20,
+                }
+            ],
+            "ogVideo": "",
+            "ogTitle": "Public Video",
+            "ogImage": "",
+            "bodyText": "Widevine PlayReady FairPlay info. Subscribe to unlock premium perks.",
+        },
+        sniffed_responses=[
+            SimpleNamespace(
+                url="https://cdn.example.com/assets/drm-analytics.js",
+                headers={"content-type": "application/javascript"},
+                status=200,
+            ),
+            SimpleNamespace(
+                url="https://cdn.example.com/public.mp4",
+                headers={"content-type": "video/mp4"},
+                status=200,
+            ),
+        ],
+    )
+    ctx_public = _FakeContext(page_public)
+    browser_public = _FakeBrowser(ctx_public)
+
+    async def launcher_public() -> _FakeBrowser:
+        return browser_public
+
+    adapter_public = BrowserDiscoveryAdapter(browser_launcher=launcher_public)
+    res_public = await adapter_public.discover("https://example.com/article-with-video")
+    assert res_public.count_kind == DiscoveryCountKind.SINGLE
+    assert res_public.items[0].source_url == "https://cdn.example.com/public.mp4"
+
+    # 2. Actual HLS SAMPLE-AES manifest response triggers ACCESS_RESTRICTED even if URL has .m3u8
+    async def encrypted_manifest() -> str:
+        return '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT="com.widevine.alpha"\n'
+
+    page_drm = _FakePage(
+        dom_payload={
+            "videos": [{"url": "https://cdn.example.com/stream.m3u8", "title": "Protected"}],
+            "ogVideo": "",
+            "ogTitle": "Protected",
+            "ogImage": "",
+            "bodyText": "Watch now",
+        },
+        sniffed_responses=[
+            SimpleNamespace(
+                url="https://cdn.example.com/stream.m3u8",
+                headers={"content-type": "application/vnd.apple.mpegurl"},
+                status=200,
+                text=encrypted_manifest,
+            )
+        ],
+    )
+    ctx_drm = _FakeContext(page_drm)
+    browser_drm = _FakeBrowser(ctx_drm)
+
+    async def launcher_drm() -> _FakeBrowser:
+        return browser_drm
+
+    adapter_drm = BrowserDiscoveryAdapter(browser_launcher=launcher_drm)
+    with pytest.raises(MediaSaveoError) as exc_info:
+        await adapter_drm.discover("https://example.com/encrypted-stream")
+    assert exc_info.value.code == ErrorCode.ACCESS_RESTRICTED

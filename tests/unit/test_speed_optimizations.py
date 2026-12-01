@@ -12,8 +12,13 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot.ui.progress import ProgressStage, ThrottledProgressUpdater
 from core.contracts.media import MediaFormat, OutputKind, ProcessedOutput, ProcessingRequest
-from core.delivery.mtproto_client import BotTokenMTProtoUploader
+from core.delivery.mtproto_client import (
+    BotTokenMTProtoUploader,
+    is_mtproto_configured,
+    validate_mtproto_credentials,
+)
 from core.delivery.router import HybridDeliveryRouter
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.processing.ffmpeg_processor import FFmpegProcessor
 from core.processing.workspace import JobWorkspace
 from core.providers.ytdlp_adapter import (
@@ -378,3 +383,75 @@ async def test_progress_updater_throttles_edits_and_skips_noop_edits() -> None:
         is False
     )
     assert bot.edit_message_text.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_mtproto_credential_validation_and_api_id_invalid_error_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from telethon.errors import ApiIdInvalidError  # type: ignore[import-untyped]
+
+    # Placeholder .env.example credentials are rejected safely
+    assert (
+        is_mtproto_configured(
+            api_id=12345678,
+            api_hash="0123456789abcdef0123456789abcdef",
+            bot_token="123456:valid_bot_token",
+        )
+        is False
+    )
+    assert (
+        validate_mtproto_credentials(
+            api_id=12345678,
+            api_hash="0123456789abcdef0123456789abcdef",
+            bot_token="123456:valid_bot_token",
+        )
+        is not None
+    )
+    # Invalid api_hash format is rejected
+    assert (
+        is_mtproto_configured(
+            api_id=29876543,
+            api_hash="not-a-valid-32-hex-hash",
+            bot_token="123456:valid_bot_token",
+        )
+        is False
+    )
+    # Real-format credentials validate cleanly
+    assert (
+        is_mtproto_configured(
+            api_id=29876543,
+            api_hash="a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            bot_token="123456:valid_bot_token",
+        )
+        is True
+    )
+
+    # Placeholder credentials fail cleanly at start() without invoking TelegramClient
+    placeholder_uploader = BotTokenMTProtoUploader(
+        api_id=12345678,
+        api_hash="0123456789abcdef0123456789abcdef",
+        bot_token="123456:valid_bot_token",
+    )
+    with pytest.raises(MediaSaveoError) as placeholder_exc:
+        await placeholder_uploader.start()
+    assert placeholder_exc.value.code == ErrorCode.PROCESSING_FAILED
+
+    # ApiIdInvalidError during Telethon start() maps to MediaSaveoError instead of crashing
+    fake_client = MagicMock()
+    fake_client.start = AsyncMock(side_effect=ApiIdInvalidError(request=None))
+    fake_client.disconnect = AsyncMock()
+    monkeypatch.setattr(
+        "core.delivery.mtproto_client.TelegramClient",
+        MagicMock(return_value=fake_client),
+    )
+    bad_uploader = BotTokenMTProtoUploader(
+        api_id=29876543,
+        api_hash="a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        bot_token="123456:valid_bot_token",
+    )
+    with pytest.raises(MediaSaveoError) as exc_info:
+        await bad_uploader.start()
+    assert exc_info.value.code == ErrorCode.PROCESSING_FAILED
+    assert "ApiIdInvalidError" in exc_info.value.detail
+    fake_client.disconnect.assert_awaited_once()

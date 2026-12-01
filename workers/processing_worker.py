@@ -23,7 +23,11 @@ from core.cache.media_cache import TwoTierMediaCache
 from core.config import get_settings
 from core.contracts.media import MediaFormat, OutputKind, ProcessedOutput, ProcessingRequest
 from core.delivery.auto_delete import schedule_message_autodelete
-from core.delivery.mtproto_client import BotTokenMTProtoUploader, is_mtproto_configured
+from core.delivery.mtproto_client import (
+    BotTokenMTProtoUploader,
+    is_mtproto_configured,
+    validate_mtproto_credentials,
+)
 from core.delivery.router import HybridDeliveryRouter, is_cache_bypass_url
 from core.errors.taxonomy import ErrorCode, MediaSaveoError, get_user_safe_message
 from core.logging import (
@@ -39,7 +43,13 @@ from core.providers.format_normalizer import select_fallback_format, select_grou
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
 from core.providers.source_classifier import build_delivery_caption, classify_source
-from core.providers.webpage_fallback import close_shared_http_client, set_redirect_cache_redis
+from core.providers.webpage_fallback import (
+    close_shared_http_client,
+    discover_webpage_fallback,
+    is_instagram_url,
+    is_pinterest_url,
+    set_redirect_cache_redis,
+)
 from core.providers.ytdlp_adapter import (
     DEFAULT_AUDIO_FORMAT_SELECTOR,
     DEFAULT_DIRECT_720P_FORMAT_SELECTOR,
@@ -610,42 +620,72 @@ async def process_media_task(
                         download_ms += dl_ms_run
                         mux_ms += mux_ms_run
                         recovered = True
-                    elif task.direct_mode and adapter.provider_id == "ytdlp":
-                        # Fallback to gallery_dl for photo/carousel posts (e.g. IG /p/ or pin)
-                        gallery_adapter = None
-                        with contextlib.suppress(KeyError, Exception):
-                            gallery_adapter = registry.get_by_id("gallery_dl")
-                        if gallery_adapter is not None:
+                allow_direct_fallback = (
+                    not recovered
+                    and task.direct_mode
+                    and adapter.provider_id == "ytdlp"
+                    and (
+                        exc.code
+                        in {
+                            ErrorCode.FORMAT_UNAVAILABLE,
+                            ErrorCode.SOURCE_UNAVAILABLE,
+                            ErrorCode.SOURCE_UNSUPPORTED,
+                            ErrorCode.NO_MEDIA_FOUND,
+                        }
+                        or (
+                            exc.code == ErrorCode.ACCESS_RESTRICTED
+                            and (
+                                is_pinterest_url(item_source_url)
+                                or is_instagram_url(item_source_url)
+                            )
+                        )
+                    )
+                )
+                if allow_direct_fallback:
+                    disc_res = None
+                    gallery_adapter = None
+                    with contextlib.suppress(KeyError, Exception):
+                        gallery_adapter = registry.get_by_id("gallery_dl")
+                    if gallery_adapter is not None:
+                        with contextlib.suppress(MediaSaveoError, Exception):
                             disc_res = await gallery_adapter.discover(item_source_url)
-                            if disc_res.items:
-                                disc_item = disc_res.items[0]
-                                auto_img = select_group_auto_format(
-                                    disc_item.formats,
-                                    prefer_audio=task.prefer_audio,
-                                )
-                                if auto_img is not None:
-                                    adapter = gallery_adapter
-                                    selected_fmt = auto_img
-                                    item_title = disc_item.title
-                                    caption = build_delivery_caption(item_title, classification)
-                                    req = ProcessingRequest(
-                                        job_id=task.job_id,
-                                        provider_id=gallery_adapter.provider_id,
-                                        source_url=disc_item.source_url,
-                                        selected_format=selected_fmt,
-                                        output_kind=selected_fmt.output_kind,
-                                        title=item_title,
-                                        max_file_size_bytes=max_file_size_bytes,
-                                    )
-                                    (
-                                        raw_path,
-                                        processed,
-                                        dl_ms_run,
-                                        mux_ms_run,
-                                    ) = await _download_and_mux(gallery_adapter, req, selected_fmt)
-                                    download_ms += dl_ms_run
-                                    mux_ms += mux_ms_run
-                                    recovered = True
+                    if disc_res is None or not disc_res.items:
+                        with contextlib.suppress(MediaSaveoError, Exception):
+                            disc_res = await discover_webpage_fallback(item_source_url)
+                    if disc_res is not None and disc_res.items:
+                        disc_item = disc_res.items[0]
+                        auto_img = select_group_auto_format(
+                            disc_item.formats,
+                            prefer_audio=task.prefer_audio,
+                        )
+                        if auto_img is not None:
+                            fallback_adapter: Any = gallery_adapter or adapter
+                            if disc_res.provider_id == "direct_media":
+                                with contextlib.suppress(KeyError, Exception):
+                                    fallback_adapter = registry.get_by_id("direct_media")
+                            adapter = fallback_adapter
+                            selected_fmt = auto_img
+                            item_title = disc_item.title
+                            caption = build_delivery_caption(item_title, classification)
+                            dl_target_url = auto_img.direct_url or disc_item.source_url
+                            req = ProcessingRequest(
+                                job_id=task.job_id,
+                                provider_id=fallback_adapter.provider_id,
+                                source_url=dl_target_url,
+                                selected_format=selected_fmt,
+                                output_kind=selected_fmt.output_kind,
+                                title=item_title,
+                                max_file_size_bytes=max_file_size_bytes,
+                            )
+                            (
+                                raw_path,
+                                processed,
+                                dl_ms_run,
+                                mux_ms_run,
+                            ) = await _download_and_mux(fallback_adapter, req, selected_fmt)
+                            download_ms += dl_ms_run
+                            mux_ms += mux_ms_run
+                            recovered = True
                 if not recovered:
                     raise
 
@@ -856,20 +896,31 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
     )
 
     mtproto: BotTokenMTProtoUploader | None = None
+    api_hash_val = (
+        settings.telegram_api_hash.get_secret_value() if settings.telegram_api_hash else None
+    )
+    bot_token_val = settings.bot_token.get_secret_value()
     if is_mtproto_configured(
         api_id=settings.telegram_api_id,
-        api_hash=settings.telegram_api_hash.get_secret_value()
-        if settings.telegram_api_hash
-        else None,
-        bot_token=settings.bot_token.get_secret_value(),
+        api_hash=api_hash_val,
+        bot_token=bot_token_val,
     ):
         assert settings.telegram_api_id is not None
-        assert settings.telegram_api_hash is not None
+        assert api_hash_val is not None
         mtproto = BotTokenMTProtoUploader(
             api_id=settings.telegram_api_id,
-            api_hash=settings.telegram_api_hash.get_secret_value(),
-            bot_token=settings.bot_token.get_secret_value(),
+            api_hash=api_hash_val,
+            bot_token=bot_token_val,
             session_name=settings.mtproto_session_name,
+        )
+    elif settings.telegram_api_id is not None or api_hash_val is not None:
+        logger.warning(
+            "mtproto_disabled_invalid_credentials",
+            reason=validate_mtproto_credentials(
+                api_id=settings.telegram_api_id,
+                api_hash=api_hash_val,
+                bot_token=bot_token_val,
+            ),
         )
 
     media_cache = TwoTierMediaCache(redis_client=redis_client, repo=cache_repo)

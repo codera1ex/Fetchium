@@ -110,6 +110,7 @@ class Settings(BaseSettings):
         "webhook_url",
         "webhook_secret",
         "telegram_api_id",
+        "telegram_api_hash",
         "mtproto_dump_chat_id",
         "admin_alert_chat_id",
         "force_join_channel_id",
@@ -123,8 +124,13 @@ class Settings(BaseSettings):
     )
     @classmethod
     def _empty_str_to_none(cls, value: Any) -> Any:
-        if isinstance(value, str) and not value.strip():
-            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+                cleaned = cleaned[1:-1].strip()
+            if not cleaned:
+                return None
+            return cleaned
         return value
 
     @field_validator("operator_cookies_path", mode="before")

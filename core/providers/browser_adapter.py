@@ -22,16 +22,44 @@ from core.security.ssrf import SSRFError, validate_url
 from core.security.url_normalizer import normalize_url
 
 _MEDIA_URL_EXTENSIONS = (".mp4", ".webm", ".m3u8", ".mpd", ".m4v", ".mov")
+_MANIFEST_URL_EXTENSIONS = (".m3u8", ".mpd")
+_STATIC_ASSET_EXTENSIONS = (
+    ".js",
+    ".mjs",
+    ".css",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".ico",
+    ".woff",
+    ".woff2",
+)
 
-_DRM_SIGNALS = (
+_DRM_MANIFEST_MARKERS = (
     "com.widevine.alpha",
     "com.microsoft.playready",
     "com.apple.fps",
+    "com.apple.streamingkeydelivery",
+    "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+    "9a04f079-9840-4286-ab92-e65be0885f95",
+    "eme_encrypted",
+    "ext-x-key:method=sample-aes",
+    "method=sample-aes-ctr",
+    "method=sample-aes-cenc",
+    "<contentprotection",
+    "cenc:default_kid",
+)
+
+_DRM_SIGNAL_URL_MARKERS = (
     "widevine",
     "playready",
     "fairplay",
-    "eme_encrypted",
-    "ext-x-key:method=sample-aes",
+    "/drm/",
+    "/drm?",
+    "drm-license",
 )
 
 _LOGIN_WALL_MARKERS = (
@@ -39,7 +67,10 @@ _LOGIN_WALL_MARKERS = (
     "log in to view",
     "members-only content",
     "subscribe to unlock",
-    "paywall",
+    "behind a paywall",
+    "subscription required",
+    "this video is private",
+    "account is private",
 )
 
 
@@ -48,11 +79,47 @@ def _is_media_stream_url(url: str) -> bool:
     return any(path.endswith(ext) for ext in _MEDIA_URL_EXTENSIONS)
 
 
-def _detect_drm_or_login(signals: list[str], body_text: str) -> bool:
-    combined = (" ".join(signals) + " " + body_text).lower()
-    return any(marker in combined for marker in _DRM_SIGNALS) or any(
-        marker in combined for marker in _LOGIN_WALL_MARKERS
+def _is_manifest_response(url: str, content_type: str) -> bool:
+    path = urlsplit(url).path.lower()
+    if any(path.endswith(ext) for ext in _MANIFEST_URL_EXTENSIONS):
+        return True
+    return any(
+        token in content_type
+        for token in (
+            "application/vnd.apple.mpegurl",
+            "application/x-mpegurl",
+            "application/dash+xml",
+        )
     )
+
+
+def _is_static_asset_url(url: str) -> bool:
+    path = urlsplit(url).path.lower()
+    return any(path.endswith(ext) for ext in _STATIC_ASSET_EXTENSIONS)
+
+
+def _extract_manifest_drm_markers(manifest_text: str) -> list[str]:
+    """Extract genuine EME/HLS-SAMPLE-AES/DASH ContentProtection DRM markers from manifests."""
+    lowered = manifest_text.lower()
+    return [marker for marker in _DRM_MANIFEST_MARKERS if marker in lowered]
+
+
+def _detect_drm_or_login(
+    signals: list[str],
+    body_text: str,
+    *,
+    has_playable_media: bool = False,
+) -> bool:
+    """Detect active DRM signals in manifests/license URLs or login gates when no media loaded."""
+    joined_signals = " ".join(signals).lower()
+    if any(marker in joined_signals for marker in _DRM_MANIFEST_MARKERS) or any(
+        marker in joined_signals for marker in _DRM_SIGNAL_URL_MARKERS
+    ):
+        return True
+    if has_playable_media:
+        return False
+    lower_body = body_text.lower()
+    return any(marker in lower_body for marker in _LOGIN_WALL_MARKERS)
 
 
 class BrowserDiscoveryAdapter(BaseProviderAdapter):
@@ -113,6 +180,8 @@ class BrowserDiscoveryAdapter(BaseProviderAdapter):
 
         sniffed_urls: list[str] = []
         drm_signals: list[str] = []
+        manifest_tasks: list[asyncio.Task[None]] = []
+        auth_http_blocked = False
 
         try:
             pw, browser = await self._launch_browser()
@@ -130,16 +199,41 @@ class BrowserDiscoveryAdapter(BaseProviderAdapter):
 
             await page.route("**/*", _on_route)
 
+            async def _inspect_manifest_response(resp: Any) -> None:
+                text_fn = getattr(resp, "text", None)
+                if not callable(text_fn):
+                    return
+                with contextlib.suppress(Exception):
+                    manifest_body = await text_fn()
+                    if isinstance(manifest_body, str) and len(manifest_body) <= 524_288:
+                        drm_signals.extend(_extract_manifest_drm_markers(manifest_body))
+
             def _on_response(response: Any) -> None:
+                nonlocal auth_http_blocked
                 resp_url = str(getattr(response, "url", ""))
                 headers = getattr(response, "headers", {}) or {}
                 ctype = str(headers.get("content-type", "")).lower()
+                status_code = getattr(response, "status", None)
+                if status_code in {401, 403} and resp_url.rstrip("/") == norm.normalized_url.rstrip(
+                    "/"
+                ):
+                    auth_http_blocked = True
                 if _is_media_stream_url(resp_url) or any(
                     token in ctype
                     for token in ("video/", "application/vnd.apple.mpegurl", "application/dash+xml")
                 ):
                     sniffed_urls.append(resp_url)
-                if "drm" in resp_url.lower() or "widevine" in resp_url.lower():
+                if _is_manifest_response(resp_url, ctype) and callable(
+                    getattr(response, "text", None)
+                ):
+                    with contextlib.suppress(RuntimeError):
+                        manifest_tasks.append(
+                            asyncio.create_task(_inspect_manifest_response(response))
+                        )
+                lowered_url = resp_url.lower()
+                if not _is_static_asset_url(lowered_url) and any(
+                    marker in lowered_url for marker in _DRM_SIGNAL_URL_MARKERS
+                ):
                     drm_signals.append(resp_url)
 
             page.on("response", _on_response)
@@ -182,6 +276,12 @@ class BrowserDiscoveryAdapter(BaseProviderAdapter):
                 return dom_data
 
             dom = await asyncio.wait_for(_render_and_extract(), timeout=self._timeout_seconds)
+            if manifest_tasks:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        asyncio.gather(*manifest_tasks, return_exceptions=True),
+                        timeout=2.0,
+                    )
 
         except TimeoutError as exc:
             raise MediaSaveoError(ErrorCode.JOB_TIMEOUT, "Browser discovery timed out.") from exc
@@ -207,11 +307,6 @@ class BrowserDiscoveryAdapter(BaseProviderAdapter):
                     await pw.stop()
 
         body_text = str(dom.get("bodyText") or "")
-        if _detect_drm_or_login(drm_signals, body_text):
-            raise MediaSaveoError(
-                ErrorCode.ACCESS_RESTRICTED,
-                "Detected DRM protection or private login wall on webpage.",
-            )
 
         candidates: list[dict[str, Any]] = []
         for entry in dom.get("videos") or []:
@@ -286,6 +381,16 @@ class BrowserDiscoveryAdapter(BaseProviderAdapter):
                     else None,
                     formats=[fmt],
                 )
+            )
+
+        if _detect_drm_or_login(
+            drm_signals,
+            body_text,
+            has_playable_media=bool(valid_items),
+        ) or (not valid_items and auth_http_blocked):
+            raise MediaSaveoError(
+                ErrorCode.ACCESS_RESTRICTED,
+                "Detected DRM protection or private login wall on webpage.",
             )
 
         if not valid_items:
