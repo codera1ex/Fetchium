@@ -1,5 +1,6 @@
 """URL intake handlers (normal messages, captions, /dl, /audio)."""
 
+import asyncio
 import contextlib
 import inspect
 import re
@@ -36,6 +37,16 @@ router = Router(name="urls")
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _ANY_SCHEME_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s]+")
+_BG_UI_TASKS: set[asyncio.Task[object]] = set()
+
+
+def _fire_bg_ui(coro: object) -> None:
+    """Launch non-critical UI calls (sendChatAction, non-blocking keyboard edits) off hot path."""
+    if not inspect.iscoroutine(coro):
+        return
+    task: asyncio.Task[object] = asyncio.create_task(coro)
+    _BG_UI_TASKS.add(task)
+    task.add_done_callback(_BG_UI_TASKS.discard)
 
 
 def extract_http_url(text: str | None) -> str | None:
@@ -157,6 +168,71 @@ async def _process_url_intake_impl(
         await message.answer(
             build_error_card("Extraction workers are initializing. Please try again shortly."),
         )
+        return
+
+    bot_obj = getattr(message, "bot", None)
+    if bot_obj is not None:
+        with contextlib.suppress(Exception):
+            action_kind = "upload_audio" if prefer_audio else "upload_video"
+            _fire_bg_ui(bot_obj.send_chat_action(chat_id=message.chat.id, action=action_kind))
+
+    direct_enabled = getattr(job_service, "supports_direct_download", False) is True
+    enqueue_direct = getattr(job_service, "enqueue_direct_download", None)
+    if direct_enabled and callable(enqueue_direct):
+        status_msg = await send_with_flood_guard(
+            lambda: message.answer(
+                format_progress_text(
+                    stage=ProgressStage.DOWNLOADING,
+                    detail="Starting fast download...",
+                    percent=0.0,
+                ),
+            ),
+            scope="url_status",
+            chat_id=message.chat.id,
+            max_wait_seconds=5.0,
+            retry_once=True,
+        )
+        if status_msg is None:
+            return
+        try:
+            job_id_res = enqueue_direct(
+                user_id=message.from_user.id,
+                chat_id=message.chat.id,
+                status_message_id=status_msg.message_id,
+                url=url,
+                prefer_audio=prefer_audio,
+            )
+            job_id = await job_id_res if inspect.isawaitable(job_id_res) else str(job_id_res)
+        except FetchiumError as exc:
+            await _safe_edit_status(status_msg, build_error_card(exc.user_message))
+            return
+        except Exception:
+            await _safe_edit_status(
+                status_msg,
+                build_error_card(get_user_safe_message(ErrorCode.PROCESSING_FAILED)),
+            )
+            return
+
+        uid = message.from_user.id
+        target_status_msg = status_msg
+
+        async def _attach_cancel_btn() -> None:
+            wait_kb = await build_cancel_keyboard(
+                store=callback_store,
+                user_id=uid,
+                job_id=job_id,
+            )
+            await _safe_edit_status(
+                target_status_msg,
+                format_progress_text(
+                    stage=ProgressStage.DOWNLOADING,
+                    detail="Downloading media...",
+                    percent=0.0,
+                ),
+                reply_markup=wait_kb,
+            )
+
+        _fire_bg_ui(_attach_cancel_btn())
         return
 
     supersede_fn = getattr(job_service, "supersede_user_jobs", None)

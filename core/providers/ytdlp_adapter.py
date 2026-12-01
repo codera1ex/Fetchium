@@ -25,6 +25,7 @@ from core.providers.webpage_fallback import (
     build_request_headers,
     discover_webpage_fallback,
     expand_short_url_safely,
+    expand_short_url_with_cache,
     get_shared_http_client,
     is_pin_shortlink,
     is_pinterest_url,
@@ -33,6 +34,7 @@ from core.security.cookies import resolve_operator_cookies_path
 from core.security.ssrf import SSRFError, validate_redirect_hop, validate_url, verify_pinned_ip
 from core.security.url_normalizer import normalize_url
 
+_DEFAULT_EXPAND_SHORT_URL_SAFELY = expand_short_url_safely
 logger = get_logger("core.providers.ytdlp")
 
 _RESTRICTED_MARKERS = (
@@ -109,6 +111,23 @@ def _http_retry_sleep(n: int = 0, **kwargs: Any) -> float:
     return float(min(0.5 + max(0, n) * 0.75, 2.5))
 
 
+DEFAULT_720P_FORMAT_SELECTOR = (
+    "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+    "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
+)
+DEFAULT_DIRECT_720P_FORMAT_SELECTOR = (
+    "bestvideo[height<=720][filesize<50M][ext=mp4]+bestaudio[ext=m4a]/"
+    "best[height<=720][filesize<50M][ext=mp4]/"
+    "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+    "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
+)
+DEFAULT_HD_FORMAT_SELECTOR = (
+    "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+    "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best"
+)
+DEFAULT_AUDIO_FORMAT_SELECTOR = "bestaudio/best"
+
+
 def _sanitize_video_format_selector(format_id: str) -> str:
     """Strip bare audio-only branches (e.g. '/bestaudio/') from video format selectors."""
     branches = [part.strip() for part in format_id.split("/") if part.strip()]
@@ -122,7 +141,15 @@ def _sanitize_video_format_selector(format_id: str) -> str:
     ]
     if kept:
         return "/".join(kept)
-    return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best[vcodec!=none]"
+    return DEFAULT_720P_FORMAT_SELECTOR
+
+
+def _is_format_unavailable_retryable(exc: Exception) -> bool:
+    """Return True when yt-dlp failed on a strict format selector (retry with resilient chain)."""
+    msg = str(exc).lower()
+    if "no video formats found" in msg or "no video could be found" in msg:
+        return False
+    return "requested format is not available" in msg or "format is not available" in msg
 
 
 def _is_hls_format_selector(format_id: str) -> bool:
@@ -237,6 +264,16 @@ class YtDlpAdapter(BaseProviderAdapter):
             info = ydl.extract_info(url, download=True)
             if not isinstance(info, dict):
                 raise FetchiumError(ErrorCode.PROCESSING_FAILED, "yt-dlp returned empty metadata.")
+            duration_raw = info.get("duration")
+            self._last_download_metadata: dict[str, Any] = {
+                "title": str(info.get("title") or info.get("fulltitle") or "").strip()[:512],
+                "duration_seconds": (
+                    int(duration_raw) if isinstance(duration_raw, (int, float)) else None
+                ),
+                "webpage_url": str(info.get("webpage_url") or url),
+                "ext": str(info.get("ext") or "mp4"),
+                "extractor": str(info.get("extractor_key") or info.get("extractor") or ""),
+            }
             filename = ydl.prepare_filename(info)
             return Path(filename)
 
@@ -260,13 +297,23 @@ class YtDlpAdapter(BaseProviderAdapter):
         t_start = time.perf_counter()
         target_url = norm.normalized_url
         redirect_ms = 0.0
+        redirect_cache_hit = False
         if is_pin_shortlink(target_url):
             t_redir = time.perf_counter()
-            target_url = await expand_short_url_safely(
-                target_url,
-                allow_non_standard_ports=self._allow_non_standard_ports,
+            if expand_short_url_safely is not _DEFAULT_EXPAND_SHORT_URL_SAFELY:
+                target_url = await expand_short_url_safely(
+                    target_url,
+                    allow_non_standard_ports=self._allow_non_standard_ports,
+                )
+                redirect_cache_hit = False
+            else:
+                target_url, redirect_cache_hit = await expand_short_url_with_cache(
+                    target_url,
+                    allow_non_standard_ports=self._allow_non_standard_ports,
+                )
+            redirect_ms = (
+                0.0 if redirect_cache_hit else round((time.perf_counter() - t_redir) * 1000.0, 2)
             )
-            redirect_ms = round((time.perf_counter() - t_redir) * 1000.0, 2)
 
         opts = self._base_ydl_opts()
         opts["http_headers"] = build_request_headers(target_url)
@@ -314,6 +361,7 @@ class YtDlpAdapter(BaseProviderAdapter):
         logger.info(
             "ytdlp_discovery_timings",
             redirect_ms=redirect_ms,
+            redirect_cache_hit=redirect_cache_hit,
             extract_ms=extract_ms,
             discovery_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
         )
@@ -489,6 +537,7 @@ class YtDlpAdapter(BaseProviderAdapter):
         workspace_dir: Path,
         *,
         progress_cb: ProgressCallback | None = None,
+        metadata_out: dict[str, Any] | None = None,
     ) -> Path:
         try:
             await validate_url(
@@ -497,6 +546,13 @@ class YtDlpAdapter(BaseProviderAdapter):
             )
         except SSRFError as exc:
             raise FetchiumError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
+
+        download_url = request.source_url
+        if is_pin_shortlink(download_url):
+            download_url, _redir_hit = await expand_short_url_with_cache(
+                download_url,
+                allow_non_standard_ports=self._allow_non_standard_ports,
+            )
 
         fast_path = await self._try_download_direct_stream(
             request,
@@ -535,13 +591,13 @@ class YtDlpAdapter(BaseProviderAdapter):
                 asyncio.run_coroutine_threadsafe(_emit(), loop)
 
         req_fmt = (
-            request.selected_format.format_id
+            (request.selected_format.format_id or DEFAULT_AUDIO_FORMAT_SELECTOR)
             if request.selected_format.is_audio_only
             else _sanitize_video_format_selector(request.selected_format.format_id)
         )
         is_hls_req = _is_hls_format_selector(req_fmt)
         opts = self._base_ydl_opts()
-        opts["http_headers"] = build_request_headers(request.source_url)
+        opts["http_headers"] = build_request_headers(download_url)
         if is_hls_req:
             opts.pop("http_chunk_size", None)
         opts.update(
@@ -549,10 +605,12 @@ class YtDlpAdapter(BaseProviderAdapter):
                 "format": req_fmt,
                 "outtmpl": str(workspace_dir / "%(id)s.%(ext)s"),
                 "max_filesize": request.max_file_size_bytes,
-                "merge_output_format": "mp4",
                 "progress_hooks": [_hook],
             }
         )
+        if not request.selected_format.is_audio_only:
+            opts["merge_output_format"] = "mp4"
+
         ext_dl = resolve_external_downloader(self._external_downloader)
         if ext_dl == "aria2c" and "+" not in req_fmt and not is_hls_req:
             opts["external_downloader"] = "aria2c"
@@ -568,15 +626,62 @@ class YtDlpAdapter(BaseProviderAdapter):
             }
 
         async def _execute_attempt(attempt_opts: dict[str, Any]) -> Path:
+            self._last_download_metadata = {}
             candidate = await asyncio.wait_for(
-                asyncio.to_thread(self._download_sync, request.source_url, attempt_opts),
+                asyncio.to_thread(self._download_sync, download_url, attempt_opts),
                 timeout=self._download_timeout,
             )
-            return _resolve_nonempty_download(candidate, workspace_dir)
+            resolved = _resolve_nonempty_download(candidate, workspace_dir)
+            if metadata_out is not None and self._last_download_metadata:
+                metadata_out.update(self._last_download_metadata)
+            return resolved
+
+        def _resilient_fallback_selector() -> str:
+            if request.selected_format.is_audio_only:
+                return DEFAULT_AUDIO_FORMAT_SELECTOR
+            if (request.selected_format.height or 0) > 720 or (
+                request.selected_format.format_signature == "best_hd"
+            ):
+                return DEFAULT_HD_FORMAT_SELECTOR
+            return DEFAULT_720P_FORMAT_SELECTOR
 
         try:
             downloaded_path = await _execute_attempt(opts)
         except (TimeoutError, yt_dlp.utils.DownloadError) as exc:
+            if isinstance(exc, yt_dlp.utils.DownloadError) and _is_format_unavailable_retryable(
+                exc
+            ):
+                resilient_fmt = _resilient_fallback_selector()
+                if resilient_fmt != req_fmt:
+                    logger.warning(
+                        "ytdlp_format_unavailable_fallback",
+                        job_id=request.job_id,
+                        original_format=req_fmt,
+                        fallback_format=resilient_fmt,
+                    )
+                    _clean_partial_files(workspace_dir)
+                    fmt_retry_opts = dict(opts)
+                    fmt_retry_opts["format"] = resilient_fmt
+                    fmt_retry_opts.pop("external_downloader", None)
+                    fmt_retry_opts.pop("external_downloader_args", None)
+                    if not request.selected_format.is_audio_only:
+                        fmt_retry_opts["merge_output_format"] = "mp4"
+                    try:
+                        downloaded_path = await _execute_attempt(fmt_retry_opts)
+                        if downloaded_path.stat().st_size > request.max_file_size_bytes:
+                            raise FetchiumError(
+                                ErrorCode.FILE_TOO_LARGE, "Downloaded file exceeds max size limit."
+                            )
+                        return downloaded_path
+                    except TimeoutError as fmt_to_exc:
+                        raise FetchiumError(
+                            ErrorCode.JOB_TIMEOUT, "Media download timed out."
+                        ) from fmt_to_exc
+                    except yt_dlp.utils.DownloadError as fmt_dl_exc:
+                        if not is_transient_range_or_conn_error(fmt_dl_exc):
+                            raise _classify_ytdlp_error(fmt_dl_exc) from fmt_dl_exc
+                        exc = fmt_dl_exc
+
             if not is_transient_range_or_conn_error(exc):
                 if isinstance(exc, TimeoutError):
                     raise FetchiumError(ErrorCode.JOB_TIMEOUT, "Media download timed out.") from exc
@@ -591,14 +696,14 @@ class YtDlpAdapter(BaseProviderAdapter):
             _clean_partial_files(workspace_dir)
 
             fallback_fmt = (
-                f"{req_fmt}/bestaudio/best"
+                f"{req_fmt}/{DEFAULT_AUDIO_FORMAT_SELECTOR}"
                 if request.selected_format.is_audio_only
-                else f"{req_fmt}/best[ext=mp4]/best"
+                else f"{req_fmt}/{DEFAULT_720P_FORMAT_SELECTOR}"
             )
 
             def _build_retry_opts(*, hls_ffmpeg: bool = False) -> dict[str, Any]:
                 retry_opts = self._base_ydl_opts()
-                retry_opts["http_headers"] = build_request_headers(request.source_url)
+                retry_opts["http_headers"] = build_request_headers(download_url)
                 retry_opts.pop("http_chunk_size", None)
                 retry_opts.pop("external_downloader", None)
                 retry_opts.pop("external_downloader_args", None)
@@ -609,10 +714,11 @@ class YtDlpAdapter(BaseProviderAdapter):
                         "format": fallback_fmt,
                         "outtmpl": str(workspace_dir / "%(id)s.%(ext)s"),
                         "max_filesize": request.max_file_size_bytes,
-                        "merge_output_format": "mp4",
                         "progress_hooks": [_hook],
                     }
                 )
+                if not request.selected_format.is_audio_only:
+                    retry_opts["merge_output_format"] = "mp4"
                 if hls_ffmpeg:
                     retry_opts["hls_prefer_native"] = False
                     retry_opts["external_downloader"] = {"m3u8": "ffmpeg"}

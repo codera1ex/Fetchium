@@ -7,6 +7,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.types import (
     FSInputFile,
+    InlineKeyboardMarkup,
     InputMediaAudio,
     InputMediaDocument,
     InputMediaLivePhoto,
@@ -68,6 +69,7 @@ class AiogramDeliveryTransport:
         file_id: str,
         media_type: str,
         caption: str | None = None,
+        reply_markup: InlineKeyboardMarkup | None = None,
     ) -> None:
         self._last_message_ids.clear()
         try:
@@ -77,25 +79,44 @@ class AiogramDeliveryTransport:
                         chat_id=chat_id,
                         video=file_id,
                         caption=caption,
+                        reply_markup=reply_markup,
                         supports_streaming=True,
                     )
                 )
             elif media_type in {OutputKind.AUDIO_MP3.value, OutputKind.AUDIO_M4A.value}:
                 msg = await self._send_with_retry(
-                    lambda: self._bot.send_audio(chat_id=chat_id, audio=file_id, caption=caption)
+                    lambda: self._bot.send_audio(
+                        chat_id=chat_id,
+                        audio=file_id,
+                        caption=caption,
+                        reply_markup=reply_markup,
+                    )
                 )
             elif media_type == OutputKind.VOICE_OPUS.value:
                 msg = await self._send_with_retry(
-                    lambda: self._bot.send_voice(chat_id=chat_id, voice=file_id, caption=caption)
+                    lambda: self._bot.send_voice(
+                        chat_id=chat_id,
+                        voice=file_id,
+                        caption=caption,
+                        reply_markup=reply_markup,
+                    )
                 )
             elif media_type == OutputKind.IMAGE.value:
                 msg = await self._send_with_retry(
-                    lambda: self._bot.send_photo(chat_id=chat_id, photo=file_id, caption=caption)
+                    lambda: self._bot.send_photo(
+                        chat_id=chat_id,
+                        photo=file_id,
+                        caption=caption,
+                        reply_markup=reply_markup,
+                    )
                 )
             else:
                 msg = await self._send_with_retry(
                     lambda: self._bot.send_document(
-                        chat_id=chat_id, document=file_id, caption=caption
+                        chat_id=chat_id,
+                        document=file_id,
+                        caption=caption,
+                        reply_markup=reply_markup,
                     )
                 )
             self._record_message_id(msg)
@@ -108,6 +129,7 @@ class AiogramDeliveryTransport:
         chat_id: int,
         output: ProcessedOutput,
         caption: str | None = None,
+        reply_markup: InlineKeyboardMarkup | None = None,
     ) -> tuple[str | None, str | None]:
         self._last_message_ids.clear()
         paths_to_validate = (
@@ -170,6 +192,7 @@ class AiogramDeliveryTransport:
                             chat_id=chat_id,
                             photo=FSInputFile(output.file_path),
                             caption=caption,
+                            reply_markup=reply_markup,
                             request_timeout=self._upload_timeout_seconds,
                         )
                     )
@@ -191,6 +214,7 @@ class AiogramDeliveryTransport:
                     chat_id=chat_id,
                     document=FSInputFile(output.file_path),
                     caption=caption,
+                    reply_markup=reply_markup,
                     request_timeout=self._upload_timeout_seconds,
                 )
             )
@@ -207,6 +231,7 @@ class AiogramDeliveryTransport:
                     width=output.width,
                     height=output.height,
                     duration=output.duration_seconds,
+                    reply_markup=reply_markup,
                     supports_streaming=True,
                     request_timeout=self._upload_timeout_seconds,
                 )
@@ -222,6 +247,7 @@ class AiogramDeliveryTransport:
                     audio=input_file,
                     caption=caption,
                     duration=output.duration_seconds,
+                    reply_markup=reply_markup,
                     request_timeout=self._upload_timeout_seconds,
                 )
             )
@@ -236,6 +262,7 @@ class AiogramDeliveryTransport:
                     voice=input_file,
                     caption=caption,
                     duration=output.duration_seconds,
+                    reply_markup=reply_markup,
                     request_timeout=self._upload_timeout_seconds,
                 )
             )
@@ -248,6 +275,7 @@ class AiogramDeliveryTransport:
                 chat_id=chat_id,
                 document=input_file,
                 caption=caption,
+                reply_markup=reply_markup,
                 request_timeout=self._upload_timeout_seconds,
             )
         )

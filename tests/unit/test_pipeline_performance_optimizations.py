@@ -197,7 +197,7 @@ async def test_orchestrator_caches_discovery_in_redis_and_records_discovery_ms(
         discovery_cache_ttl_seconds=600,
     )
 
-    # First run calls adapter and does NOT retain Redis discovery cache under zero-retention
+    # First run calls adapter and populates Redis discovery cache
     job_id_1, res1 = await svc.start_discovery(
         user_id=1,
         chat_id=1,
@@ -205,7 +205,7 @@ async def test_orchestrator_caches_discovery_in_redis_and_records_discovery_ms(
     )
     assert res1.items[0].title == "Fast Reel"
     assert adapter.discover.await_count == 1
-    assert not any(k.startswith("cache:discovery:") for k in redis.kv)
+    assert any(k.startswith("cache:discovery:") for k in redis.kv)
 
     # Enqueue attaches discovery_ms onto ProcessingTask
     await svc.enqueue_processing(
@@ -219,14 +219,14 @@ async def test_orchestrator_caches_discovery_in_redis_and_records_discovery_ms(
     queued_task = ProcessingTask.model_validate_json(redis.lists["queue:process"][0])
     assert queued_task.discovery_ms is not None and queued_task.discovery_ms >= 0.0
 
-    # Second run performs fresh discovery rather than reading persisted URL metadata
+    # Second run hits Redis discovery cache directly without calling adapter.discover again!
     _job_id_2, res2 = await svc.start_discovery(
         user_id=2,
         chat_id=2,
         url="https://www.instagram.com/reel/XYZ/",
     )
     assert res2.items[0].title == "Fast Reel"
-    assert adapter.discover.await_count == 2
+    assert adapter.discover.await_count == 1
 
 
 @pytest.mark.asyncio

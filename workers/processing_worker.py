@@ -5,14 +5,19 @@ import contextlib
 import inspect
 import shutil
 import time
+from collections.abc import Coroutine
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.types import InlineKeyboardMarkup
 
+from bot.keyboards.media import build_post_delivery_keyboard
+from bot.services.callback_store import RedisCallbackStore
 from bot.services.delivery_transport import AiogramDeliveryTransport
 from core.config import get_settings
 from core.contracts.media import MediaFormat, OutputKind, ProcessedOutput, ProcessingRequest
@@ -29,12 +34,17 @@ from core.logging import (
 from core.processing.ffmpeg_processor import FFmpegProcessor
 from core.processing.workspace import JobWorkspace, resolve_fast_temp_root, sanitize_filename
 from core.providers.direct_media_adapter import DirectMediaAdapter
-from core.providers.format_normalizer import select_fallback_format
+from core.providers.format_normalizer import select_fallback_format, select_group_auto_format
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
 from core.providers.source_classifier import build_delivery_caption, classify_source
-from core.providers.webpage_fallback import close_shared_http_client
-from core.providers.ytdlp_adapter import YtDlpAdapter
+from core.providers.webpage_fallback import close_shared_http_client, set_redirect_cache_redis
+from core.providers.ytdlp_adapter import (
+    DEFAULT_AUDIO_FORMAT_SELECTOR,
+    DEFAULT_DIRECT_720P_FORMAT_SELECTOR,
+    DEFAULT_HD_FORMAT_SELECTOR,
+    YtDlpAdapter,
+)
 from core.queue.job_queue import (
     DEFAULT_STALE_MAX_AGE_SECONDS,
     ProcessingTask,
@@ -104,27 +114,35 @@ async def process_media_task(
     db_ms = 0.0
     redirect_ms = round(float(task.redirect_ms or 0.0), 2)
     extract_ms = round(float(task.extract_ms or 0.0), 2)
+    bg_tasks: set[asyncio.Task[Any]] = set()
+    used_cache_hit = bool(task.cache_hit)
+
+    def _spawn_bg(coro: Coroutine[Any, Any, Any]) -> None:
+        bg: asyncio.Task[Any] = asyncio.create_task(coro)
+        bg_tasks.add(bg)
+        bg.add_done_callback(bg_tasks.discard)
 
     async def _purge_job_records() -> None:
         nonlocal records_purged, db_ms
         if records_purged:
             return
         records_purged = True
-        t_purge_db = time.perf_counter()
-        purge_db = getattr(job_repo, "purge_job", None)
-        if callable(purge_db):
-            with contextlib.suppress(Exception):
-                res = purge_db(job_id=job_uuid)
-                if inspect.isawaitable(res):
-                    await res
-        if cache_repo is not None and job_url_hash is not None:
-            purge_cache_fn = getattr(cache_repo, "purge_by_url_hash", None)
-            if callable(purge_cache_fn):
+        if not task.direct_mode:
+            t_purge_db = time.perf_counter()
+            purge_db = getattr(job_repo, "purge_job", None)
+            if callable(purge_db):
                 with contextlib.suppress(Exception):
-                    res = purge_cache_fn(url_hash=job_url_hash)
+                    res = purge_db(job_id=job_uuid)
                     if inspect.isawaitable(res):
                         await res
-        db_ms += (time.perf_counter() - t_purge_db) * 1000.0
+            if cache_repo is not None and job_url_hash is not None:
+                purge_cache_fn = getattr(cache_repo, "purge_by_url_hash", None)
+                if callable(purge_cache_fn):
+                    with contextlib.suppress(Exception):
+                        res = purge_cache_fn(url_hash=job_url_hash)
+                        if inspect.isawaitable(res):
+                            await res
+            db_ms += (time.perf_counter() - t_purge_db) * 1000.0
         purge_redis = getattr(queue, "purge_job_artifacts", None)
         if callable(purge_redis):
             with contextlib.suppress(Exception):
@@ -133,6 +151,7 @@ async def process_media_task(
                     url_hash=job_url_hash,
                     format_signatures=tuple(purged_signatures),
                     keep_cancel_flag=False,
+                    keep_discovery_cache=True,
                 )
                 if inspect.isawaitable(res):
                     await res
@@ -151,22 +170,24 @@ async def process_media_task(
     ) -> None:
         nonlocal last_emit_at, last_emit_stage
         now = time.monotonic()
-        if not completed and stage == last_emit_stage and (now - last_emit_at) < 1.5:
+        if not completed and stage == last_emit_stage and (now - last_emit_at) < 2.5:
             return
         last_emit_at = now
         last_emit_stage = stage
-        await queue.publish_progress(
-            ProgressEvent(
-                job_id=task.job_id,
-                chat_id=task.chat_id,
-                message_id=task.status_message_id,
-                stage=stage,
-                title=title,
-                percent=percent,
-                detail=detail,
-                completed=completed,
-            )
+        event = ProgressEvent(
+            job_id=task.job_id,
+            chat_id=task.chat_id,
+            message_id=task.status_message_id,
+            stage=stage,
+            title=title,
+            percent=percent,
+            detail=detail,
+            completed=completed,
         )
+        if completed:
+            await queue.publish_progress(event)
+        else:
+            _spawn_bg(queue.publish_progress(event))
 
     try:
         if is_request_stale(
@@ -190,52 +211,95 @@ async def process_media_task(
             job_id=task.job_id,
             user_id=task.user_id,
             format_signature=task.format_signature,
+            direct_mode=task.direct_mode,
             queue_wait_ms=queue_wait_ms,
         )
-        t_db_get = time.perf_counter()
-        job = await job_repo.get_owned_job(job_id=job_uuid, user_id=task.user_id)
-        db_ms += (time.perf_counter() - t_db_get) * 1000.0
-        if job is None:
-            logger.warning("processing_task_job_not_found", job_id=task.job_id)
-            await _emit(
-                "Failed",
-                detail="Job record was not found. Please send the link again.",
-                completed=True,
-            )
-            return
 
-        job_url_hash = getattr(job, "url_hash", None)
-        item = next((it for it in job.media_items if it.item_index == task.item_index), None)
-        if item is None:
-            raise FetchiumError(ErrorCode.NO_MEDIA_FOUND, "Selected media item not found.")
+        item_title = "Media"
+        item_source_url = task.source_url or ""
+        normalized_url = task.source_url or ""
+        provider_id_hint: str | None = None
+        available_formats: list[MediaFormat] = []
+        selected_fmt: MediaFormat | None = None
 
-        raw_formats = item.available_formats.get("formats", [])
-        available_formats = [MediaFormat.model_validate(f) for f in raw_formats]
-        selected_fmt = next(
-            (f for f in available_formats if f.format_signature == task.format_signature),
-            None,
-        )
-        if selected_fmt is None and task.format_signature == "mp4_720p" and not available_formats:
-            selected_fmt = MediaFormat(
-                format_id=(
-                    "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
-                    "best[height<=720][ext=mp4]/best[height<=720]/best"
-                ),
-                format_signature="mp4_720p",
-                label="720p Auto",
-                ext="mp4",
-                output_kind=OutputKind.VIDEO_MP4,
+        if task.direct_mode and task.source_url:
+            job_url_hash = task.url_hash
+            if task.format_signature == "mp3_audio" or task.prefer_audio:
+                selected_fmt = MediaFormat(
+                    format_id=DEFAULT_AUDIO_FORMAT_SELECTOR,
+                    format_signature="mp3_audio",
+                    label="MP3 Audio",
+                    ext="mp3",
+                    output_kind=OutputKind.AUDIO_MP3,
+                    is_audio_only=True,
+                )
+            elif task.format_signature == "best_hd":
+                selected_fmt = MediaFormat(
+                    format_id=DEFAULT_HD_FORMAT_SELECTOR,
+                    format_signature="best_hd",
+                    label="Best HD",
+                    ext="mp4",
+                    output_kind=OutputKind.VIDEO_MP4,
+                )
+            else:
+                selected_fmt = MediaFormat(
+                    format_id=DEFAULT_DIRECT_720P_FORMAT_SELECTOR,
+                    format_signature="mp4_720p",
+                    label="720p Auto",
+                    ext="mp4",
+                    output_kind=OutputKind.VIDEO_MP4,
+                )
+        else:
+            t_db_get = time.perf_counter()
+            job = await job_repo.get_owned_job(job_id=job_uuid, user_id=task.user_id)
+            db_ms += (time.perf_counter() - t_db_get) * 1000.0
+            if job is None:
+                logger.warning("processing_task_job_not_found", job_id=task.job_id)
+                await _emit(
+                    "Failed",
+                    detail="Job record was not found. Please send the link again.",
+                    completed=True,
+                )
+                return
+
+            job_url_hash = getattr(job, "url_hash", None)
+            normalized_url = job.normalized_url
+            provider_id_hint = job.provider_id
+            item = next((it for it in job.media_items if it.item_index == task.item_index), None)
+            if item is None:
+                raise FetchiumError(ErrorCode.NO_MEDIA_FOUND, "Selected media item not found.")
+
+            item_title = item.title
+            item_source_url = item.source_media_url
+            raw_formats = item.available_formats.get("formats", [])
+            available_formats = [MediaFormat.model_validate(f) for f in raw_formats]
+            selected_fmt = next(
+                (f for f in available_formats if f.format_signature == task.format_signature),
+                None,
             )
+            if (
+                selected_fmt is None
+                and task.format_signature == "mp4_720p"
+                and not available_formats
+            ):
+                selected_fmt = MediaFormat(
+                    format_id=DEFAULT_DIRECT_720P_FORMAT_SELECTOR,
+                    format_signature="mp4_720p",
+                    label="720p Auto",
+                    ext="mp4",
+                    output_kind=OutputKind.VIDEO_MP4,
+                )
+
         if selected_fmt is None:
             raise FetchiumError(ErrorCode.FORMAT_UNAVAILABLE, "Selected format not available.")
 
         classification = classify_source(
-            job.normalized_url,
-            provider_id=job.provider_id,
+            normalized_url,
+            provider_id=provider_id_hint,
         )
-        caption = build_delivery_caption(item.title, classification)
+        caption = build_delivery_caption(item_title, classification)
         audio_caption = build_delivery_caption(
-            item.title,
+            item_title,
             classification,
             is_companion_audio=True,
         )
@@ -267,27 +331,33 @@ async def process_media_task(
                     t.add_done_callback(autodelete_tasks.discard)
 
         async def _try_deliver_cached_with_companion(fmt: MediaFormat) -> bool:
+            if not job_url_hash:
+                return False
             t_cache_up = time.perf_counter()
             cached_res = await delivery_router.try_deliver_cached(
                 chat_id=task.chat_id,
-                url_hash=job.url_hash,
+                url_hash=job_url_hash,
                 format_signature=fmt.format_signature,
                 caption=caption,
             )
             if cached_res is None:
                 return False
             delivered_msg_ids.extend(cached_res.delivered_message_ids)
-            if fmt.output_kind == OutputKind.VIDEO_MP4 and not fmt.is_audio_only:
+            if (
+                not task.direct_mode
+                and fmt.output_kind == OutputKind.VIDEO_MP4
+                and not fmt.is_audio_only
+            ):
                 cached_audio = await delivery_router.try_deliver_cached(
                     chat_id=task.chat_id,
-                    url_hash=job.url_hash,
+                    url_hash=job_url_hash,
                     format_signature="mp3_audio",
                     caption=audio_caption,
                 )
                 if cached_audio is None:
                     cached_audio = await delivery_router.try_deliver_cached(
                         chat_id=task.chat_id,
-                        url_hash=job.url_hash,
+                        url_hash=job_url_hash,
                         format_signature="m4a_audio",
                         caption=audio_caption,
                     )
@@ -296,7 +366,7 @@ async def process_media_task(
             upload_ms = round((time.perf_counter() - t_cache_up) * 1000.0, 2)
             await _schedule_safety_autodelete()
             await _purge_job_records()
-            await _emit("Completed", title=item.title, percent=100.0, completed=True)
+            await _emit("Completed", title=item_title, percent=100.0, completed=True)
             exec_ms = round((time.perf_counter() - pipeline_started) * 1000.0, 2)
             rounded_db_ms = round(db_ms, 2)
             logger.info(
@@ -304,6 +374,7 @@ async def process_media_task(
                 request_id=req_id,
                 job_id=task.job_id,
                 via="cache",
+                cache_hit=True,
                 queue_wait_ms=queue_wait_ms,
                 discovery_ms=task.discovery_ms,
                 redirect_ms=redirect_ms,
@@ -340,8 +411,8 @@ async def process_media_task(
                 return bool(await res)
             return False
 
-        if callable(acquire_sf):
-            acquired = await _try_acquire_sf(job.url_hash, selected_fmt.format_signature)
+        if callable(acquire_sf) and job_url_hash:
+            acquired = await _try_acquire_sf(job_url_hash, selected_fmt.format_signature)
             if not acquired and singleflight_wait_seconds > 0:
                 wait_deadline = time.monotonic() + singleflight_wait_seconds
                 while time.monotonic() < wait_deadline:
@@ -351,7 +422,7 @@ async def process_media_task(
                         return
                     if callable(locked_sf):
                         lock_res = locked_sf(
-                            url_hash=job.url_hash,
+                            url_hash=job_url_hash,
                             format_signature=selected_fmt.format_signature,
                         )
                         still_locked = (
@@ -364,22 +435,33 @@ async def process_media_task(
                     await asyncio.sleep(0.5)
                 if await _try_deliver_cached_with_companion(selected_fmt):
                     return
-                acquired = await _try_acquire_sf(job.url_hash, selected_fmt.format_signature)
+                acquired = await _try_acquire_sf(job_url_hash, selected_fmt.format_signature)
             if acquired:
-                active_singleflight_key = (job.url_hash, selected_fmt.format_signature)
+                active_singleflight_key = (job_url_hash, selected_fmt.format_signature)
 
-        # 2. Isolated workspace download -> FFmpeg -> Hybrid Delivery
-        t_db_proc = time.perf_counter()
-        await job_repo.update_status(
-            job_id=job_uuid,
-            status="PROCESSING",
-            selected_format_id=selected_fmt.format_id,
-        )
-        db_ms += (time.perf_counter() - t_db_proc) * 1000.0
-        adapter = registry.get_by_id(job.provider_id or "ytdlp")
+        # 2. Non-critical DB status write moved off critical path; direct_mode skips DB write
+        if not task.direct_mode:
+            fmt_id_for_status = selected_fmt.format_id
+
+            async def _mark_processing_bg() -> None:
+                with contextlib.suppress(Exception):
+                    await job_repo.update_status(
+                        job_id=job_uuid,
+                        status="PROCESSING",
+                        selected_format_id=fmt_id_for_status,
+                    )
+
+            _spawn_bg(_mark_processing_bg())
+
+        if provider_id_hint:
+            adapter = registry.get_by_id(provider_id_hint)
+        elif hasattr(registry, "resolve"):
+            adapter = registry.resolve(item_source_url)
+        else:
+            adapter = registry.get_by_id("ytdlp")
 
         async with JobWorkspace(temp_root, task.job_id) as ws:
-            await _emit("Downloading", title=item.title, percent=0.0, detail="Downloading media...")
+            await _emit("Downloading", title=item_title, percent=0.0, detail="Downloading media...")
 
             async def _dl_progress(downloaded: int, total: int | None) -> None:
                 if await queue.is_cancelled(task.job_id):
@@ -390,22 +472,33 @@ async def process_media_task(
                     if pct is None and downloaded > 0
                     else None
                 )
-                await _emit("Downloading", title=item.title, percent=pct, detail=detail)
+                await _emit("Downloading", title=item_title, percent=pct, detail=detail)
 
             req = ProcessingRequest(
                 job_id=task.job_id,
                 provider_id=adapter.provider_id,
-                source_url=item.source_media_url,
+                source_url=item_source_url,
                 selected_format=selected_fmt,
                 output_kind=selected_fmt.output_kind,
-                title=item.title,
+                title=item_title,
                 max_file_size_bytes=max_file_size_bytes,
             )
 
-            async def _run_download_cancellable(dl_req: ProcessingRequest) -> Path:
-                dl_task = asyncio.create_task(
-                    adapter.download(dl_req, ws.path, progress_cb=_dl_progress)
-                )
+            async def _run_download_cancellable(
+                dl_adapter: Any,
+                dl_req: ProcessingRequest,
+                meta_out: dict[str, Any] | None = None,
+            ) -> Path:
+                if meta_out is not None and isinstance(dl_adapter, YtDlpAdapter):
+                    coro = dl_adapter.download(
+                        dl_req,
+                        ws.path,
+                        progress_cb=_dl_progress,
+                        metadata_out=meta_out,
+                    )
+                else:
+                    coro = dl_adapter.download(dl_req, ws.path, progress_cb=_dl_progress)
+                dl_task = asyncio.create_task(coro)
 
                 async def _watch_cancel() -> None:
                     while not dl_task.done():
@@ -433,16 +526,32 @@ async def process_media_task(
                         await watch_task
 
             async def _download_and_mux(
+                cur_adapter: Any,
                 cur_req: ProcessingRequest,
                 cur_fmt: MediaFormat,
             ) -> tuple[Path, ProcessedOutput, float, float]:
+                nonlocal item_title, caption, audio_caption
+                dl_meta: dict[str, Any] = {}
                 t_dl = time.perf_counter()
-                cur_raw = await _run_download_cancellable(cur_req)
+                cur_raw = await _run_download_cancellable(
+                    cur_adapter,
+                    cur_req,
+                    meta_out=dl_meta if task.direct_mode else None,
+                )
                 dl_elapsed_ms = (time.perf_counter() - t_dl) * 1000.0
+                if dl_meta.get("title"):
+                    item_title = str(dl_meta["title"])
+                    cur_req = cur_req.model_copy(update={"title": item_title})
+                    caption = build_delivery_caption(item_title, classification)
+                    audio_caption = build_delivery_caption(
+                        item_title,
+                        classification,
+                        is_companion_audio=True,
+                    )
                 if await queue.is_cancelled(task.job_id):
                     raise JobCancelledError()
                 if cur_fmt.output_kind not in {OutputKind.IMAGE, OutputKind.ALBUM}:
-                    await _emit("Remuxing", title=item.title)
+                    await _emit("Remuxing", title=item_title)
                 t_mux = time.perf_counter()
                 cur_out = await processor.process(cur_req, cur_raw, ws)
                 mux_elapsed_ms = (time.perf_counter() - t_mux) * 1000.0
@@ -452,58 +561,136 @@ async def process_media_task(
             mux_ms = 0.0
             try:
                 raw_path, processed, dl_ms_run, mux_ms_run = await _download_and_mux(
-                    req, selected_fmt
+                    adapter, req, selected_fmt
                 )
                 download_ms += dl_ms_run
                 mux_ms += mux_ms_run
             except FetchiumError as exc:
                 if await queue.is_cancelled(task.job_id):
                     raise JobCancelledError() from exc
+                recovered = False
                 if exc.code in {ErrorCode.FORMAT_UNAVAILABLE, ErrorCode.SOURCE_UNAVAILABLE}:
                     fallback = select_fallback_format(selected_fmt, available_formats)
                     if fallback is not None:
                         selected_fmt = fallback
                         req = req.model_copy(update={"selected_format": fallback})
                         raw_path, processed, dl_ms_run, mux_ms_run = await _download_and_mux(
-                            req, selected_fmt
+                            adapter, req, selected_fmt
                         )
                         download_ms += dl_ms_run
                         mux_ms += mux_ms_run
-                    else:
-                        raise
-                else:
+                        recovered = True
+                    elif task.direct_mode and adapter.provider_id == "ytdlp":
+                        # Fallback to gallery_dl for photo/carousel posts (e.g. IG /p/ or pin)
+                        gallery_adapter = None
+                        with contextlib.suppress(KeyError, Exception):
+                            gallery_adapter = registry.get_by_id("gallery_dl")
+                        if gallery_adapter is not None:
+                            disc_res = await gallery_adapter.discover(item_source_url)
+                            if disc_res.items:
+                                disc_item = disc_res.items[0]
+                                auto_img = select_group_auto_format(
+                                    disc_item.formats,
+                                    prefer_audio=task.prefer_audio,
+                                )
+                                if auto_img is not None:
+                                    adapter = gallery_adapter
+                                    selected_fmt = auto_img
+                                    item_title = disc_item.title
+                                    caption = build_delivery_caption(item_title, classification)
+                                    req = ProcessingRequest(
+                                        job_id=task.job_id,
+                                        provider_id=gallery_adapter.provider_id,
+                                        source_url=disc_item.source_url,
+                                        selected_format=selected_fmt,
+                                        output_kind=selected_fmt.output_kind,
+                                        title=item_title,
+                                        max_file_size_bytes=max_file_size_bytes,
+                                    )
+                                    (
+                                        raw_path,
+                                        processed,
+                                        dl_ms_run,
+                                        mux_ms_run,
+                                    ) = await _download_and_mux(gallery_adapter, req, selected_fmt)
+                                    download_ms += dl_ms_run
+                                    mux_ms += mux_ms_run
+                                    recovered = True
+                if not recovered:
                     raise
 
             if await queue.is_cancelled(task.job_id):
                 raise JobCancelledError()
 
-            t_db_up = time.perf_counter()
-            await job_repo.update_status(
-                job_id=job_uuid,
-                status="UPLOADING",
-                file_size_bytes=processed.file_size_bytes,
-            )
-            db_ms += (time.perf_counter() - t_db_up) * 1000.0
-            await _emit("Uploading", title=item.title, percent=0.0)
+            if not task.direct_mode:
+
+                async def _mark_uploading_bg(sz: int) -> None:
+                    with contextlib.suppress(Exception):
+                        await job_repo.update_status(
+                            job_id=job_uuid,
+                            status="UPLOADING",
+                            file_size_bytes=sz,
+                        )
+
+                _spawn_bg(_mark_uploading_bg(processed.file_size_bytes))
+
+            if bot is not None:
+                with contextlib.suppress(Exception):
+                    action_kind = (
+                        "upload_audio"
+                        if processed.output_kind in {OutputKind.AUDIO_MP3, OutputKind.AUDIO_M4A}
+                        else "upload_photo"
+                        if processed.output_kind in {OutputKind.IMAGE, OutputKind.ALBUM}
+                        else "upload_video"
+                    )
+                    _spawn_bg(bot.send_chat_action(chat_id=task.chat_id, action=action_kind))
+            await _emit("Uploading", title=item_title, percent=0.0)
+
+            post_reply_markup: InlineKeyboardMarkup | None = None
+            redis_conn = getattr(queue, "_redis", None)
+            if (
+                task.direct_mode
+                and processed.output_kind == OutputKind.VIDEO_MP4
+                and not selected_fmt.is_audio_only
+                and redis_conn is not None
+                and hasattr(redis_conn, "set")
+            ):
+                with contextlib.suppress(Exception):
+                    post_reply_markup = await build_post_delivery_keyboard(
+                        store=RedisCallbackStore(redis_conn),
+                        user_id=task.user_id,
+                        job_id=task.job_id,
+                        source_url=normalized_url,
+                        output_kind=processed.output_kind,
+                        format_signature=selected_fmt.format_signature,
+                    )
 
             async def _mtproto_progress(sent: int, total: int) -> None:
                 pct = (sent / total * 100.0) if total > 0 else None
-                await _emit("Uploading", title=item.title, percent=pct)
+                await _emit("Uploading", title=item_title, percent=pct)
 
             t_upload = time.perf_counter()
-            delivery_res = await delivery_router.deliver_file(
-                chat_id=task.chat_id,
-                url_hash=job.url_hash,
-                format_signature=selected_fmt.format_signature,
-                output=processed,
-                caption=caption,
-                mtproto_progress_cb=_mtproto_progress,
-            )
+            deliver_kwargs: dict[str, Any] = {
+                "chat_id": task.chat_id,
+                "url_hash": job_url_hash or task.job_id,
+                "format_signature": selected_fmt.format_signature,
+                "output": processed,
+                "caption": caption,
+                "mtproto_progress_cb": _mtproto_progress,
+            }
+            if post_reply_markup is not None:
+                deliver_kwargs["reply_markup"] = post_reply_markup
+            delivery_res = await delivery_router.deliver_file(**deliver_kwargs)
             upload_ms = (time.perf_counter() - t_upload) * 1000.0
             delivered_msg_ids.extend(delivery_res.delivered_message_ids)
 
-            # Extract and deliver companion audio (stream-copied M4A when AAC, else MP3).
-            if selected_fmt.output_kind == OutputKind.VIDEO_MP4 and not selected_fmt.is_audio_only:
+            # In legacy discovery-selected video jobs, deliver companion audio too.
+            # In direct_mode, "🎵 Audio (MP3)" button below the video handles on-demand audio.
+            if (
+                not task.direct_mode
+                and selected_fmt.output_kind == OutputKind.VIDEO_MP4
+                and not selected_fmt.is_audio_only
+            ):
                 with contextlib.suppress(Exception):
                     detected_audio = processed.audio_codec
                     if detected_audio is None:
@@ -526,10 +713,10 @@ async def process_media_task(
                         audio_req = ProcessingRequest(
                             job_id=task.job_id,
                             provider_id=adapter.provider_id,
-                            source_url=item.source_media_url,
+                            source_url=item_source_url,
                             selected_format=audio_fmt,
                             output_kind=comp_kind,
-                            title=item.title,
+                            title=item_title,
                             artist=classification.source_name,
                             max_file_size_bytes=max_file_size_bytes,
                         )
@@ -541,7 +728,7 @@ async def process_media_task(
                         t_comp_up = time.perf_counter()
                         audio_res = await delivery_router.deliver_file(
                             chat_id=task.chat_id,
-                            url_hash=job.url_hash,
+                            url_hash=job_url_hash or task.job_id,
                             format_signature=comp_sig,
                             output=audio_out,
                             caption=audio_caption,
@@ -551,7 +738,7 @@ async def process_media_task(
 
         await _schedule_safety_autodelete()
         await _purge_job_records()
-        await _emit("Completed", title=item.title, percent=100.0, completed=True)
+        await _emit("Completed", title=item_title, percent=100.0, completed=True)
         exec_ms = round((time.perf_counter() - pipeline_started) * 1000.0, 2)
         rounded_db_ms = round(db_ms, 2)
         rounded_dl_ms = round(download_ms, 2)
@@ -562,6 +749,8 @@ async def process_media_task(
             request_id=req_id,
             job_id=task.job_id,
             via=delivery_res.via,
+            cache_hit=used_cache_hit,
+            direct_mode=task.direct_mode,
             queue_wait_ms=queue_wait_ms,
             discovery_ms=task.discovery_ms,
             redirect_ms=redirect_ms,
@@ -597,6 +786,9 @@ async def process_media_task(
         safe_msg = get_user_safe_message(ErrorCode.PROCESSING_FAILED)
         await _emit("Failed", detail=safe_msg, completed=True)
     finally:
+        if bg_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*list(bg_tasks), return_exceptions=True)
         if active_singleflight_key is not None and callable(release_sf):
             sf_url_hash, sf_fmt_sig = active_singleflight_key
             with contextlib.suppress(Exception):
@@ -623,6 +815,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
     job_repo = JobRepository(session_factory)
     cache_repo = MediaCacheRepository(session_factory)
     redis_client = get_redis_client_from_settings(settings)
+    set_redirect_cache_redis(redis_client)
     queue = RedisJobQueue(redis_client)
 
     bot = Bot(

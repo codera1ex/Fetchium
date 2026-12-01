@@ -16,7 +16,11 @@ from core.delivery.mtproto_client import BotTokenMTProtoUploader
 from core.delivery.router import HybridDeliveryRouter
 from core.processing.ffmpeg_processor import FFmpegProcessor
 from core.processing.workspace import JobWorkspace
-from core.providers.ytdlp_adapter import YtDlpAdapter, resolve_external_downloader
+from core.providers.ytdlp_adapter import (
+    DEFAULT_720P_FORMAT_SELECTOR,
+    YtDlpAdapter,
+    resolve_external_downloader,
+)
 
 
 @pytest.mark.asyncio
@@ -158,7 +162,7 @@ async def test_ytdlp_range_and_connection_error_automatic_fallback(
     assert "http_chunk_size" not in attempts[1]
     assert attempts[1]["concurrent_fragment_downloads"] == 1
     assert attempts[1]["nopart"] is True
-    assert attempts[1]["format"] == "22/best[ext=mp4]/best"
+    assert attempts[1]["format"] == f"22/{DEFAULT_720P_FORMAT_SELECTOR}"
     assert not (tmp_path / "broken.mp4.part").exists()
 
 

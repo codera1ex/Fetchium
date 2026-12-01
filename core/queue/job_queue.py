@@ -20,6 +20,7 @@ WORKER_HEARTBEAT_KEY_PREFIX = "runtime:heartbeat:"
 SINGLEFLIGHT_KEY_PREFIX = "singleflight:"
 RATE_LIMIT_KEY_PREFIX = "ratelimit:user:"
 DISCOVERY_CACHE_KEY_PREFIX = "cache:discovery:"
+REDIRECT_CACHE_KEY_PREFIX = "cache:redirect:"
 DEFAULT_STALE_MAX_AGE_SECONDS = 120.0
 STALE_GRACE_SECONDS = 3.0
 
@@ -81,6 +82,11 @@ class ProcessingTask(BaseModel):
     discovery_ms: float | None = None
     redirect_ms: float | None = None
     extract_ms: float | None = None
+    direct_mode: bool = False
+    source_url: str | None = None
+    url_hash: str | None = None
+    prefer_audio: bool = False
+    cache_hit: bool = False
 
 
 class ProgressEvent(BaseModel):
@@ -129,6 +135,16 @@ class RedisJobQueue:
     async def release_user_slot(self, *, user_id: int, job_id: str) -> None:
         """Release a user's active job slot upon completion, failure, or cancellation."""
         await cast(Awaitable[int], self._redis.srem(self._active_user_set(user_id), job_id))
+
+    async def list_active_user_jobs(self, *, user_id: int) -> list[str]:
+        """Return active job IDs currently holding a concurrency slot for user_id."""
+        if not hasattr(self._redis, "smembers"):
+            return []
+        members = await cast(
+            Awaitable[set[str]],
+            self._redis.smembers(self._active_user_set(user_id)),
+        )
+        return [str(m) for m in members]
 
     async def enqueue_discovery(self, task: DiscoveryTask) -> None:
         """Push a discovery task onto Redis."""
@@ -309,6 +325,38 @@ class RedisJobQueue:
     def _discovery_cache_key(url_hash: str) -> str:
         return f"{DISCOVERY_CACHE_KEY_PREFIX}{url_hash}"
 
+    @staticmethod
+    def _redirect_cache_key(url_hash: str) -> str:
+        return f"{REDIRECT_CACHE_KEY_PREFIX}{url_hash}"
+
+    async def get_cached_redirect(self, url_hash: str) -> str | None:
+        """Return cached resolved canonical URL for a shortened URL hash, if present."""
+        if not hasattr(self._redis, "get"):
+            return None
+        raw = await self._redis.get(self._redirect_cache_key(url_hash))
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="ignore")
+        if isinstance(raw, str) and raw.startswith(("http://", "https://")):
+            return raw
+        return None
+
+    async def set_cached_redirect(
+        self,
+        url_hash: str,
+        resolved_url: str,
+        *,
+        ttl_seconds: int = 3600,
+    ) -> None:
+        """Cache resolved canonical redirect URL in Redis to eliminate repeat redirect hops."""
+        if ttl_seconds <= 0 or not hasattr(self._redis, "set"):
+            return
+        with contextlib.suppress(TypeError):
+            await self._redis.set(
+                self._redirect_cache_key(url_hash),
+                resolved_url,
+                ex=ttl_seconds,
+            )
+
     async def get_cached_discovery(self, url_hash: str) -> DiscoveryResult | None:
         """Return a short-lived cached DiscoveryResult from Redis if present and valid."""
         if not hasattr(self._redis, "get"):
@@ -344,8 +392,9 @@ class RedisJobQueue:
         url_hash: str | None = None,
         format_signatures: tuple[str, ...] = (),
         keep_cancel_flag: bool = False,
+        keep_discovery_cache: bool = False,
     ) -> None:
-        """Immediately purge Redis job state, callback tokens, discovery, and file_id keys."""
+        """Immediately purge Redis job state, callback tokens, and optional cache keys."""
         keys_to_delete: list[str] = [] if keep_cancel_flag else [self._cancel_key(job_id)]
 
         token_set_key = f"cb_job:{job_id}"
@@ -358,7 +407,9 @@ class RedisJobQueue:
         keys_to_delete.append(token_set_key)
 
         if url_hash:
-            keys_to_delete.append(self._discovery_cache_key(url_hash))
+            if not keep_discovery_cache:
+                keys_to_delete.append(self._discovery_cache_key(url_hash))
+                keys_to_delete.append(self._redirect_cache_key(url_hash))
             all_sigs = {
                 *format_signatures,
                 "mp4_2160p",
@@ -372,6 +423,8 @@ class RedisJobQueue:
                 "m4a_audio",
                 "voice_opus",
                 "image_best",
+                "auto_720p_50mb",
+                "best_hd",
             }
             for sig in all_sigs:
                 keys_to_delete.append(f"cache:fileid:{url_hash}:{sig}")
@@ -394,12 +447,16 @@ class RedisJobQueue:
                     await self._redis.delete(k)
 
     async def purge_stale_cache_keys(self) -> int:
-        """Remove any leftover discovery or file_id cache keys from Redis."""
+        """Remove any leftover discovery, redirect, or file_id cache keys from Redis."""
         scan_fn = getattr(self._redis, "scan_iter", None)
         if not callable(scan_fn) or not hasattr(self._redis, "delete"):
             return 0
         removed = 0
-        for pattern in (f"{DISCOVERY_CACHE_KEY_PREFIX}*", "cache:fileid:*"):
+        for pattern in (
+            f"{DISCOVERY_CACHE_KEY_PREFIX}*",
+            f"{REDIRECT_CACHE_KEY_PREFIX}*",
+            "cache:fileid:*",
+        ):
             with contextlib.suppress(Exception):
                 async for key in scan_fn(match=pattern):
                     await self._redis.delete(str(key))

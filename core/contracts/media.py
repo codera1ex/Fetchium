@@ -30,7 +30,7 @@ class DiscoveryCountKind(StrEnum):
 class MediaFormat(BaseModel):
     """Normalized selectable format option for a MediaItem."""
 
-    format_id: str = Field(..., min_length=1, max_length=128)
+    format_id: str = Field(..., min_length=1, max_length=512)
     format_signature: str = Field(..., min_length=1, max_length=128)
     label: str = Field(..., min_length=1, max_length=64)
     ext: str = Field(..., min_length=1, max_length=16)

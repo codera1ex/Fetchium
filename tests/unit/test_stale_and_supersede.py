@@ -47,6 +47,9 @@ class _FakeQueueRedis:
     async def scard(self, key: str) -> int:
         return len(self.sets.get(key, set()))
 
+    async def smembers(self, key: str) -> set[str]:
+        return set(self.sets.get(key, set()))
+
     async def sadd(self, key: str, member: str) -> int:
         s = self.sets.setdefault(key, set())
         before = len(s)
@@ -502,21 +505,24 @@ async def test_same_user_supersedes_old_link_while_multi_user_stays_concurrent(
             format_signature="mp4_720p",
         )
 
-    # User 101's new job (j2) is already QUEUED at 720p & runs concurrently with User 202's job
-    j2_list = await repo.list_active_user_jobs(user_id=101)
-    assert len(j2_list) == 1
-    j2_id = j2_list[0].id
-    assert j2_list[0].status == "QUEUED"
+    # User 101's new job (j2) is already QUEUED directly via direct_mode & runs with User 202's job
+    j2_task = ProcessingTask.model_validate_json(fake_redis.lists["queue:process"][0])
+    assert j2_task.direct_mode is True
+    assert j2_task.source_url == "https://youtube.com/watch?v=u1_second"
+    assert await queue.list_active_user_jobs(user_id=101) == [j2_task.job_id]
 
     # 4. Worker aborts superseded j1 mid-download cleanly without delivering; j2 & j_other succeed
     dl_adapter = MagicMock()
     dl_adapter.provider_id = "ytdlp"
+    downloaded_urls: list[str] = []
 
     async def _dl(req: object, ws_dir: Path, progress_cb: object = None) -> Path:
         _ = progress_cb
         req_jid = req.job_id  # type: ignore[attr-defined]
+        src_u = str(getattr(req, "source_url", ""))
         if req_jid == j1_str:
             await asyncio.sleep(2.0)  # Will be interrupted mid-download by _watch_cancel
+        downloaded_urls.append(src_u)
         p = ws_dir / "video.mp4"
         p.write_bytes(b"mp4")
         return p
@@ -524,6 +530,7 @@ async def test_same_user_supersedes_old_link_while_multi_user_stays_concurrent(
     dl_adapter.download = AsyncMock(side_effect=_dl)
     dl_reg = MagicMock()
     dl_reg.get_by_id.return_value = dl_adapter
+    dl_reg.resolve.return_value = dl_adapter
 
     async def _proc(req: object, _in: Path, ws: object) -> ProcessedOutput:
         kind = getattr(req, "output_kind", OutputKind.VIDEO_MP4)
@@ -574,14 +581,7 @@ async def test_same_user_supersedes_old_link_while_multi_user_stays_concurrent(
             max_file_size_bytes=2_000_000_000,
         ),
         process_media_task(
-            ProcessingTask(
-                job_id=str(j2_id),
-                user_id=101,
-                chat_id=-100777,
-                status_message_id=303,
-                item_index=0,
-                format_signature="mp4_720p",
-            ),
+            j2_task,
             job_repo=repo,  # type: ignore[arg-type]
             queue=queue,
             registry=dl_reg,
@@ -610,11 +610,10 @@ async def test_same_user_supersedes_old_link_while_multi_user_stays_concurrent(
     )
 
     assert len(delivered_chats) == 2
-    delivered_titles = {cap for _, cap in delivered_chats}
-    assert any("User1 Link2" in c for c in delivered_titles)
-    assert any("User2 Video" in c for c in delivered_titles)
-    assert not any("User1 Link1" in c for c in delivered_titles)
-    assert j2_id not in repo.jobs
+    assert "https://youtube.com/watch?v=u1_second" in downloaded_urls
+    assert "https://youtube.com/watch?v=u2_video" in downloaded_urls
+    assert "https://youtube.com/watch?v=u1_first" not in downloaded_urls
+    assert UUID(j2_task.job_id) not in repo.jobs
     assert UUID(j_other_str) not in repo.jobs
     assert UUID(j1_str) not in repo.jobs
     assert await queue.get_cancel_reason(j1_str) is None

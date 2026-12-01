@@ -104,9 +104,11 @@ def normalize_ytdlp_formats(
             continue
 
         fmt_id = str(fmt["format_id"])
-        # If video-only, pair with best m4a/audio or keep video-only stream (never bare bestaudio).
+        # If video-only, pair with best m4a/audio or keep video-only + resilient height fallback.
         selected_id = (
-            f"{fmt_id}+bestaudio[ext=m4a]/{fmt_id}+bestaudio/{fmt_id}" if needs_merge else fmt_id
+            f"{fmt_id}+bestaudio[ext=m4a]/{fmt_id}+bestaudio/{fmt_id}/best[height<={height}]/best"
+            if needs_merge
+            else fmt_id
         )
         raw_direct = fmt.get("url")
         direct_url = (

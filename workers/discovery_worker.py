@@ -18,7 +18,7 @@ from core.logging import (
 from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
-from core.providers.webpage_fallback import close_shared_http_client
+from core.providers.webpage_fallback import close_shared_http_client, set_redirect_cache_redis
 from core.providers.ytdlp_adapter import YtDlpAdapter
 from core.queue.job_queue import (
     DEFAULT_STALE_MAX_AGE_SECONDS,
@@ -71,7 +71,7 @@ async def process_discovery_task(
     worker_started_at: float | None = None,
     stale_max_age_seconds: float = DEFAULT_STALE_MAX_AGE_SECONDS,
     discovery_cache_ttl_seconds: int = 900,
-    enable_discovery_cache: bool = False,
+    enable_discovery_cache: bool = True,
 ) -> DiscoveryResult | None:
     """Execute a single discovery task and persist discovered media items until delivery."""
     t_start = time.perf_counter()
@@ -147,9 +147,15 @@ async def process_discovery_task(
                         if inspect.isawaitable(cache_res):
                             await cache_res
         measured_extract_ms = (time.perf_counter() - t_extract) * 1000.0
-        redirect_ms = round(float(getattr(result, "redirect_ms", 0.0) or 0.0), 2)
+        redirect_ms = (
+            0.0 if cache_hit else round(float(getattr(result, "redirect_ms", 0.0) or 0.0), 2)
+        )
         result_extract_ms = float(getattr(result, "extract_ms", 0.0) or 0.0)
-        extract_ms = round(result_extract_ms if result_extract_ms > 0.0 else measured_extract_ms, 2)
+        extract_ms = (
+            0.0
+            if cache_hit
+            else round(result_extract_ms if result_extract_ms > 0.0 else measured_extract_ms, 2)
+        )
 
         if result.count_kind == DiscoveryCountKind.ZERO or not result.items:
             await _purge_discovery_records(
@@ -211,6 +217,7 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
     session_factory = create_session_factory(engine)
     job_repo = JobRepository(session_factory)
     redis_client = get_redis_client_from_settings(settings)
+    set_redirect_cache_redis(redis_client)
     queue = RedisJobQueue(redis_client)
 
     registry = ProviderRegistry(
@@ -250,7 +257,7 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
                 worker_started_at=worker_started_at,
                 stale_max_age_seconds=float(settings.stale_request_max_age_seconds),
                 discovery_cache_ttl_seconds=settings.discovery_cache_ttl_seconds,
-                enable_discovery_cache=False,
+                enable_discovery_cache=True,
             )
 
     def _on_done(done_task: asyncio.Task[DiscoveryResult | None]) -> None:

@@ -1,8 +1,11 @@
 """Concrete BotJobService orchestrator wiring DB repositories, Redis queue, and providers."""
 
+import asyncio
 import contextlib
 import inspect
 import time
+from collections.abc import Coroutine
+from typing import Any
 from uuid import UUID, uuid4
 
 from bot.services.job_facade import JobStatusSnapshot
@@ -10,6 +13,7 @@ from core.contracts.media import DiscoveryCountKind, DiscoveryResult, MediaForma
 from core.errors.taxonomy import ErrorCode, FetchiumError
 from core.logging import bind_request_context, current_request_id, get_logger
 from core.providers.registry import ProviderRegistry
+from core.providers.webpage_fallback import expand_short_url_with_cache, is_pin_shortlink
 from core.queue.job_queue import ProcessingTask, ProgressEvent, RedisJobQueue
 from core.security.redactor import redact_url
 from core.security.ssrf import SSRFError, validate_url
@@ -24,6 +28,8 @@ logger = get_logger("bot.services.orchestrator")
 class OrchestratorJobService:
     """Implements BotJobService for production Telegram bot operation."""
 
+    supports_direct_download: bool = True
+
     def __init__(
         self,
         *,
@@ -36,7 +42,7 @@ class OrchestratorJobService:
         rate_limit_requests: int = 10,
         rate_limit_window_seconds: int = 60,
         discovery_cache_ttl_seconds: int = 900,
-        enable_discovery_cache: bool = False,
+        enable_discovery_cache: bool = True,
         allow_non_standard_ports: bool = False,
     ) -> None:
         self._user_repo = user_repo
@@ -52,6 +58,27 @@ class OrchestratorJobService:
         self._allow_non_standard_ports = allow_non_standard_ports
         self._discovery_ms_by_job: dict[str, float] = {}
         self._discovery_timings_by_job: dict[str, tuple[str, float, float, float]] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _spawn_bg(self, coro: Coroutine[Any, Any, Any]) -> None:
+        """Schedule non-critical DB/bookkeeping work off the latency-critical request path."""
+        task: asyncio.Task[Any] = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(done_task)
+            if not done_task.cancelled():
+                with contextlib.suppress(Exception):
+                    exc = done_task.exception()
+                    if exc is not None:
+                        logger.debug("orchestrator_bg_task_error", error=str(exc))
+
+        task.add_done_callback(_on_done)
+
+    async def drain_background_tasks(self) -> None:
+        """Await any pending background DB bookkeeping tasks (for graceful shutdown/tests)."""
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
 
     async def _purge_job_records(
         self,
@@ -59,6 +86,7 @@ class OrchestratorJobService:
         job_id: str,
         url_hash: str | None = None,
         keep_cancel_flag: bool = False,
+        keep_discovery_cache: bool = False,
     ) -> None:
         """Hard-delete DB job/media records and Redis keys without retaining history."""
         purge_db = getattr(self._job_repo, "purge_job", None)
@@ -74,6 +102,7 @@ class OrchestratorJobService:
                     job_id=job_id,
                     url_hash=url_hash,
                     keep_cancel_flag=keep_cancel_flag,
+                    keep_discovery_cache=keep_discovery_cache,
                 )
                 if inspect.isawaitable(res):
                     await res
@@ -127,10 +156,12 @@ class OrchestratorJobService:
         """Cancel/supersede any active jobs for user_id so only their latest link proceeds."""
         active = await self._list_active_safe(user_id)
         superseded: list[str] = []
+        seen_ids: set[str] = set()
         for job in active:
             jid = str(job.id)
             if exclude_job_id is not None and jid == exclude_job_id:
                 continue
+            seen_ids.add(jid)
             with contextlib.suppress(Exception):
                 sup_res = self._queue.request_cancel(jid, reason="superseded")
                 if inspect.isawaitable(sup_res):
@@ -159,6 +190,25 @@ class OrchestratorJobService:
                     if inspect.isawaitable(pub_res):
                         await pub_res
             superseded.append(jid)
+
+        list_redis_active = getattr(self._queue, "list_active_user_jobs", None)
+        if callable(list_redis_active):
+            with contextlib.suppress(Exception):
+                raw_ids = list_redis_active(user_id=user_id)
+                redis_jids = await raw_ids if inspect.isawaitable(raw_ids) else raw_ids
+                for rjid in redis_jids or ():
+                    jid = str(rjid)
+                    if jid in seen_ids or (exclude_job_id is not None and jid == exclude_job_id):
+                        continue
+                    with contextlib.suppress(Exception):
+                        sup_res = self._queue.request_cancel(jid, reason="superseded")
+                        if inspect.isawaitable(sup_res):
+                            await sup_res
+                    with contextlib.suppress(Exception):
+                        rel_res = self._queue.release_user_slot(user_id=user_id, job_id=jid)
+                        if inspect.isawaitable(rel_res):
+                            await rel_res
+                    superseded.append(jid)
         return superseded
 
     async def start_discovery(
@@ -249,9 +299,15 @@ class OrchestratorJobService:
                                 await cache_res
 
             measured_extract_ms = round((time.perf_counter() - t_extract) * 1000.0, 2)
-            redirect_ms = round(float(getattr(discovery, "redirect_ms", 0.0) or 0.0), 2)
+            redirect_ms = (
+                0.0 if cache_hit else round(float(getattr(discovery, "redirect_ms", 0.0) or 0.0), 2)
+            )
             disc_extract_ms = float(getattr(discovery, "extract_ms", 0.0) or 0.0)
-            extract_ms = round(disc_extract_ms if disc_extract_ms > 0.0 else measured_extract_ms, 2)
+            extract_ms = (
+                0.0
+                if cache_hit
+                else round(disc_extract_ms if disc_extract_ms > 0.0 else measured_extract_ms, 2)
+            )
             if await self._is_cancelled_safe(job_id):
                 raise FetchiumError(
                     ErrorCode.PROCESSING_FAILED,
@@ -441,6 +497,118 @@ class OrchestratorJobService:
                     await rel_res
             await self._purge_job_records(job_id=job_id, url_hash=owned_url_hash)
             raise
+
+    async def enqueue_direct_download(
+        self,
+        *,
+        user_id: int,
+        chat_id: int,
+        status_message_id: int,
+        url: str,
+        prefer_audio: bool = False,
+        format_signature: str | None = None,
+    ) -> str:
+        """Skip pre-download discovery/DB waits and enqueue single-pass download directly."""
+        await self._check_rate_limit_and_backpressure(user_id)
+
+        try:
+            await validate_url(
+                url,
+                allow_non_standard_ports=self._allow_non_standard_ports,
+            )
+            norm = normalize_url(url)
+        except SSRFError as exc:
+            code = (
+                ErrorCode.INVALID_URL
+                if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
+                else ErrorCode.UNSAFE_DESTINATION
+            )
+            raise FetchiumError(code, str(exc)) from exc
+        except ValueError as exc:
+            raise FetchiumError(ErrorCode.INVALID_URL, str(exc)) from exc
+
+        target_url = norm.normalized_url
+        target_hash = norm.url_hash
+        redirect_ms = 0.0
+        redir_hit = False
+        if is_pin_shortlink(target_url):
+            t_redir = time.perf_counter()
+            target_url, redir_hit = await expand_short_url_with_cache(
+                target_url,
+                allow_non_standard_ports=self._allow_non_standard_ports,
+                redis_client=getattr(self._queue, "_redis", None),
+            )
+            redirect_ms = 0.0 if redir_hit else round((time.perf_counter() - t_redir) * 1000.0, 2)
+            with contextlib.suppress(ValueError):
+                target_hash = normalize_url(target_url).url_hash
+
+        await self.supersede_user_jobs(user_id=user_id)
+
+        job_uuid = uuid4()
+        job_id = str(job_uuid)
+        req_id = bind_request_context(request_id=current_request_id(), job_id=job_id)
+
+        async def _upsert_bg() -> None:
+            with contextlib.suppress(Exception):
+                res = self._user_repo.upsert_user(user_id)
+                if inspect.isawaitable(res):
+                    await res
+
+        self._spawn_bg(_upsert_bg())
+
+        acquired = await self._queue.try_acquire_user_slot(
+            user_id=user_id,
+            job_id=job_id,
+            max_concurrent=self._max_concurrent,
+        )
+        if not acquired:
+            raise FetchiumError(
+                ErrorCode.PROCESSING_FAILED,
+                "Too many concurrent jobs.",
+                user_message="You have reached the maximum concurrent jobs limit. Please wait.",
+            )
+
+        sig = format_signature or ("mp3_audio" if prefer_audio else "auto_720p_50mb")
+        try:
+            await self._queue.enqueue_processing(
+                ProcessingTask(
+                    job_id=job_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    status_message_id=status_message_id,
+                    item_index=0,
+                    format_signature=sig,
+                    request_id=req_id,
+                    redirect_ms=redirect_ms,
+                    direct_mode=True,
+                    source_url=target_url,
+                    url_hash=target_hash,
+                    prefer_audio=prefer_audio,
+                    cache_hit=redir_hit,
+                )
+            )
+        except Exception:
+            with contextlib.suppress(Exception):
+                rel_res = self._queue.release_user_slot(user_id=user_id, job_id=job_id)
+                if inspect.isawaitable(rel_res):
+                    await rel_res
+            await self._purge_job_records(
+                job_id=job_id,
+                url_hash=target_hash,
+                keep_discovery_cache=True,
+            )
+            raise
+
+        logger.info(
+            "direct_download_enqueued",
+            request_id=req_id,
+            job_id=job_id,
+            format_signature=sig,
+            redirect_ms=redirect_ms,
+            cache_hit=redir_hit,
+            db_ms=0.0,
+        )
+        return job_id
 
     async def cancel_job(self, *, user_id: int, job_id: str) -> bool:
         job = await self._job_repo.get_owned_job(job_id=UUID(job_id), user_id=user_id)

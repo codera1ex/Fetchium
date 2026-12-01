@@ -1,6 +1,7 @@
 """Async SQLAlchemy engine and session factory."""
 
 import asyncio
+import contextlib
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any
@@ -88,6 +89,8 @@ def create_engine(
     *,
     pool_size: int = 5,
     max_overflow: int = 10,
+    min_size: int | None = None,
+    max_size: int | None = None,
     pool_recycle: int = 300,
     pool_timeout: float = 15.0,
     connect_timeout_seconds: int = 20,
@@ -101,15 +104,26 @@ def create_engine(
     if lowered.startswith("sqlite"):
         return create_async_engine(database_url, pool_pre_ping=True)
 
+    effective_pool_size = max(1, min_size) if min_size is not None else pool_size
+    effective_max_overflow = (
+        max(0, max_size - effective_pool_size) if max_size is not None else max_overflow
+    )
+
     connect_args: dict[str, Any] = {}
     if "asyncpg" in lowered:
 
         async def _asyncpg_connect_with_retry(*args: Any, **kwargs: Any) -> asyncpg.Connection:
-            return await run_with_connect_retry(
+            conn = await run_with_connect_retry(
                 lambda: asyncpg.connect(*args, **kwargs),
                 max_attempts=connect_retry_attempts,
                 base_delay_seconds=connect_retry_base_delay_seconds,
             )
+            transport = getattr(conn, "_transport", None)
+            sock = transport.get_extra_info("socket") if transport is not None else None
+            if sock is not None:
+                with contextlib.suppress(OSError, AttributeError):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            return conn
 
         connect_args = {
             "timeout": connect_timeout_seconds,
@@ -127,8 +141,9 @@ def create_engine(
     return create_async_engine(
         database_url,
         pool_pre_ping=True,
-        pool_size=pool_size,
-        max_overflow=max_overflow,
+        pool_use_lifo=True,
+        pool_size=effective_pool_size,
+        max_overflow=effective_max_overflow,
         pool_recycle=pool_recycle,
         pool_timeout=pool_timeout,
         connect_args=connect_args,
@@ -152,15 +167,20 @@ async def warmup_engine(
     *,
     max_attempts: int = 3,
     base_delay_seconds: float = 0.5,
+    warm_connections: int = 1,
 ) -> None:
-    """Verify initial database connectivity with backoff for Neon cold-start wake-ups."""
+    """Verify initial database connectivity and pre-warm pooled connections concurrently."""
 
     async def _probe() -> None:
         async with engine.connect() as conn:
             await conn.exec_driver_sql("SELECT 1")
 
+    async def _probe_batch() -> None:
+        count = max(1, min(warm_connections, 4))
+        await asyncio.gather(*(_probe() for _ in range(count)))
+
     await run_with_connect_retry(
-        _probe,
+        _probe_batch,
         max_attempts=max_attempts,
         base_delay_seconds=base_delay_seconds,
     )
@@ -170,7 +190,7 @@ async def create_warm_engine_from_settings(settings: "Settings") -> AsyncEngine:
     """Create a configured engine and warm initial connectivity with transient retry."""
     engine = create_engine_from_settings(settings)
     try:
-        await warmup_engine(engine)
+        await warmup_engine(engine, warm_connections=2)
     except Exception:
         await engine.dispose()
         raise

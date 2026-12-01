@@ -24,7 +24,7 @@ from core.providers.compatibility_registry import CompatibilityRegistry
 from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
-from core.providers.webpage_fallback import close_shared_http_client
+from core.providers.webpage_fallback import close_shared_http_client, set_redirect_cache_redis
 from core.providers.ytdlp_adapter import YtDlpAdapter
 from core.queue.circuit_breaker import ProviderCircuitBreaker
 from core.queue.job_queue import PROGRESS_CHANNEL, ProgressEvent, RedisJobQueue
@@ -200,6 +200,7 @@ async def run_bot() -> None:
     admin_repo = AdminRepository(session_factory)
 
     redis_client = get_redis_client_from_settings(settings)
+    set_redirect_cache_redis(redis_client)
     queue = RedisJobQueue(redis_client)
     bot_started_at = await queue.record_runtime_startup("bot")
     media_cache = None
@@ -239,7 +240,7 @@ async def run_bot() -> None:
         rate_limit_requests=settings.user_rate_limit_requests,
         rate_limit_window_seconds=settings.user_rate_limit_window_seconds,
         discovery_cache_ttl_seconds=settings.discovery_cache_ttl_seconds,
-        enable_discovery_cache=False,
+        enable_discovery_cache=True,
         allow_non_standard_ports=settings.allow_non_standard_ports,
     )
 

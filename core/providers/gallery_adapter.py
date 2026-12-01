@@ -21,7 +21,7 @@ from core.providers.base import BaseProviderAdapter, ProgressCallback
 from core.providers.webpage_fallback import (
     DEFAULT_BROWSER_USER_AGENT,
     discover_webpage_fallback,
-    expand_short_url_safely,
+    expand_short_url_with_cache,
     is_instagram_url,
     is_pin_shortlink,
     is_pinterest_url,
@@ -137,11 +137,13 @@ class GalleryDlAdapter(BaseProviderAdapter):
         redirect_ms = 0.0
         if is_pin_shortlink(target_url):
             t_redir = time.perf_counter()
-            target_url = await expand_short_url_safely(
+            target_url, redirect_cache_hit = await expand_short_url_with_cache(
                 target_url,
                 allow_non_standard_ports=self._allow_non_standard_ports,
             )
-            redirect_ms = round((time.perf_counter() - t_redir) * 1000.0, 2)
+            redirect_ms = (
+                0.0 if redirect_cache_hit else round((time.perf_counter() - t_redir) * 1000.0, 2)
+            )
 
         cmd = self._build_cmd(target_url, primary_flag="--dump-json", range_end=cap + 1)
         t_extract = time.perf_counter()

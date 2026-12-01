@@ -12,7 +12,7 @@ from redis.asyncio import Redis
 
 from core.logging import current_request_id
 
-CallbackAction = Literal["page", "item", "fmt", "back", "cancel", "noop"]
+CallbackAction = Literal["page", "item", "fmt", "back", "cancel", "noop", "alt"]
 
 
 def job_tokens_key(job_id: str) -> str:
@@ -31,6 +31,7 @@ class CallbackPayload(BaseModel):
     page: int = Field(default=0, ge=0)
     version: int = Field(default=1, ge=1)
     request_id: str | None = None
+    source_url: str | None = None
 
 
 class CallbackStore(Protocol):
@@ -112,7 +113,7 @@ class RedisCallbackStore:
             payload.model_dump_json(),
             ex=ttl_seconds,
         )
-        if hasattr(self._redis, "sadd"):
+        if payload.action != "alt" and hasattr(self._redis, "sadd"):
             tkey = job_tokens_key(payload.job_id)
             with contextlib.suppress(Exception):
                 await cast(Awaitable[int], self._redis.sadd(tkey, token))

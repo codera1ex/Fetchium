@@ -4,7 +4,7 @@ Strictly decoupled from aiogram via the DeliveryTransport protocol.
 """
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from core.cache.media_cache import CachedMediaEntry, TwoTierMediaCache
 from core.contracts.media import ProcessedOutput
@@ -29,6 +29,7 @@ class DeliveryTransport(Protocol):
         file_id: str,
         media_type: str,
         caption: str | None = None,
+        reply_markup: Any | None = None,
     ) -> None:
         """Send cached media by Telegram file_id, raising StaleFileIdError if rejected."""
 
@@ -38,6 +39,7 @@ class DeliveryTransport(Protocol):
         chat_id: int,
         output: ProcessedOutput,
         caption: str | None = None,
+        reply_markup: Any | None = None,
     ) -> tuple[str | None, str | None]:
         """Upload output via Bot API and return (file_id, file_unique_id)."""
 
@@ -79,6 +81,7 @@ class HybridDeliveryRouter:
         url_hash: str,
         format_signature: str,
         caption: str | None = None,
+        reply_markup: Any | None = None,
     ) -> DeliveryResult | None:
         """Attempt cache delivery only when persistence is explicitly enabled."""
         if not self._enable_cache_persistence or self._cache is None:
@@ -94,6 +97,7 @@ class HybridDeliveryRouter:
                 file_id=cached.telegram_file_id,
                 media_type=cached.media_type,
                 caption=caption,
+                reply_markup=reply_markup,
             )
             pop_ids = getattr(self._transport, "pop_last_message_ids", None)
             msg_ids = tuple(pop_ids()) if callable(pop_ids) else ()
@@ -122,6 +126,7 @@ class HybridDeliveryRouter:
         output: ProcessedOutput,
         caption: str | None = None,
         mtproto_progress_cb: MTProtoProgressCallback | None = None,
+        reply_markup: Any | None = None,
     ) -> DeliveryResult:
         """Deliver a processed file via Bot API (<50MB) or Bot-Token MTProto (50MB-2GB)."""
         paths_to_check = [output.file_path, *output.extra_file_paths]
@@ -143,6 +148,7 @@ class HybridDeliveryRouter:
                 chat_id=chat_id,
                 output=output,
                 caption=caption,
+                reply_markup=reply_markup,
             )
             pop_ids = getattr(self._transport, "pop_last_message_ids", None)
             msg_ids = tuple(pop_ids()) if callable(pop_ids) else ()

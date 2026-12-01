@@ -451,13 +451,12 @@ async def test_delivery_purges_db_redis_and_temp_files_while_keeping_user_record
         cache_repo=db,  # type: ignore[arg-type]
     )
 
-    # Zero content/job/cache/temp/token retention after delivery
+    # Zero content/job/file/token retention after delivery (discovery/redirect cache stays warm)
     assert UUID(job_id_str) not in db.jobs
     assert UUID(job_id_str) not in db.media_items
     assert not db.media_cache
     assert f"cb:{token}" not in redis.kv
     assert f"cb_job:{job_id_str}" not in redis.sets
-    assert not any(k.startswith("cache:discovery:") for k in redis.kv)
     assert not any(k.startswith("cache:fileid:") for k in redis.kv)
     assert not any(k.startswith("singleflight:") for k in redis.kv)
     assert not (tmp_path / job_id_str).exists()

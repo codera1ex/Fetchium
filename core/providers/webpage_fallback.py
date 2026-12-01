@@ -3,8 +3,10 @@
 import contextlib
 import html as html_lib
 import re
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from typing import Any, cast
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
@@ -41,6 +43,18 @@ DEFAULT_BROWSER_HEADERS: dict[str, str] = {
 
 _MAX_HTML_BYTES = 2 * 1024 * 1024  # 2 MB cap for HTML metadata parsing
 _SHARED_HTTP_CLIENT: httpx.AsyncClient | None = None
+_REDIRECT_CACHE_REDIS: Any | None = None
+
+
+def set_redirect_cache_redis(redis_client: Any | None) -> None:
+    """Register an async Redis client for shared short-link redirect caching."""
+    global _REDIRECT_CACHE_REDIS
+    _REDIRECT_CACHE_REDIS = redis_client
+
+
+def get_redirect_cache_redis() -> Any | None:
+    """Return the registered async Redis client for short-link redirect caching, if set."""
+    return _REDIRECT_CACHE_REDIS
 
 
 def get_shared_http_client() -> httpx.AsyncClient:
@@ -519,14 +533,33 @@ async def resolve_redirects_safely(
         raise FetchiumError(ErrorCode.SOURCE_UNAVAILABLE, str(exc)) from exc
 
 
-async def expand_short_url_safely(
+async def expand_short_url_with_cache(
     url: str,
     *,
     max_redirect_hops: int = 5,
     allow_non_standard_ports: bool = False,
     http_client: httpx.AsyncClient | None = None,
-) -> str:
-    """Expand short URLs (e.g. pin.it) within SSRF bounds, returning original URL on failure."""
+    redis_client: Any | None = None,
+    cache_ttl_seconds: int = 3600,
+) -> tuple[str, bool]:
+    """Expand short URLs with SSRF validation + Redis redirect caching; returns (url, cache_hit)."""
+    active_redis = redis_client if redis_client is not None else _REDIRECT_CACHE_REDIS
+    cache_key: str | None = None
+    with contextlib.suppress(ValueError):
+        cache_key = f"cache:redirect:{normalize_url(url).url_hash}"
+
+    if active_redis is not None and cache_key is not None and hasattr(active_redis, "get"):
+        with contextlib.suppress(Exception):
+            cached = await cast(Awaitable[Any], active_redis.get(cache_key))
+            if isinstance(cached, bytes):
+                cached = cached.decode("utf-8", errors="ignore")
+            if isinstance(cached, str) and cached.startswith(("http://", "https://")):
+                await validate_url(
+                    cached,
+                    allow_non_standard_ports=allow_non_standard_ports,
+                )
+                return cached, True
+
     try:
         resolved = await resolve_redirects_safely(
             url,
@@ -535,11 +568,46 @@ async def expand_short_url_safely(
             http_client=http_client,
             read_html=False,
         )
-        return resolved.final_url
+        final_url = resolved.final_url
     except FetchiumError as exc:
         if exc.code in {ErrorCode.INVALID_URL, ErrorCode.UNSAFE_DESTINATION}:
             raise
-        return url
+        return url, False
+
+    if (
+        active_redis is not None
+        and cache_key is not None
+        and cache_ttl_seconds > 0
+        and final_url != url
+        and hasattr(active_redis, "set")
+    ):
+        with contextlib.suppress(Exception):
+            await cast(
+                Awaitable[Any],
+                active_redis.set(cache_key, final_url, ex=cache_ttl_seconds),
+            )
+    return final_url, False
+
+
+async def expand_short_url_safely(
+    url: str,
+    *,
+    max_redirect_hops: int = 5,
+    allow_non_standard_ports: bool = False,
+    http_client: httpx.AsyncClient | None = None,
+    redis_client: Any | None = None,
+    cache_ttl_seconds: int = 3600,
+) -> str:
+    """Expand short URLs (e.g. pin.it) within SSRF bounds, returning original URL on failure."""
+    resolved_url, _cache_hit = await expand_short_url_with_cache(
+        url,
+        max_redirect_hops=max_redirect_hops,
+        allow_non_standard_ports=allow_non_standard_ports,
+        http_client=http_client,
+        redis_client=redis_client,
+        cache_ttl_seconds=cache_ttl_seconds,
+    )
+    return resolved_url
 
 
 async def _build_google_imgres_discovery(

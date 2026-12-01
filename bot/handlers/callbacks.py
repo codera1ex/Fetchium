@@ -1,6 +1,9 @@
 """Inline callback handlers with ownership validation, tap deduplication, and stale protection."""
 
+import asyncio
 import contextlib
+from collections.abc import Coroutine
+from typing import Any
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
@@ -23,6 +26,14 @@ from core.errors.taxonomy import FetchiumError
 from core.logging import bind_request_context, clear_request_context
 
 router = Router(name="callbacks")
+_BG_CB_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _fire_bg_cb(coro: Coroutine[Any, Any, Any]) -> None:
+    """Execute non-critical callback acknowledgement / chat action in background."""
+    task: asyncio.Task[Any] = asyncio.create_task(coro)
+    _BG_CB_TASKS.add(task)
+    task.add_done_callback(_BG_CB_TASKS.discard)
 
 
 async def _safe_answer_callback(
@@ -127,16 +138,56 @@ async def _dispatch_callback_payload(
     job_service: BotJobService,
 ) -> None:
     if payload.action == "noop":
-        await _safe_answer_callback(callback)
+        _fire_bg_cb(_safe_answer_callback(callback))
         return
 
     if payload.action == "cancel":
+        _fire_bg_cb(_safe_answer_callback(callback, "Cancelled"))
         await job_service.cancel_job(user_id=payload.user_id, job_id=payload.job_id)
         await _safe_edit_callback_message(
             message,
             "<b>Cancelled</b>\n\n<blockquote>This job was cancelled at your request.</blockquote>",
         )
-        await _safe_answer_callback(callback, "Cancelled")
+        return
+
+    if payload.action == "alt":
+        _fire_bg_cb(_safe_answer_callback(callback, "Starting download..."))
+        source_url = getattr(payload, "source_url", None)
+        fmt_sig = payload.format_signature or "auto_720p_50mb"
+        if not source_url or getattr(job_service, "supports_direct_download", False) is not True:
+            return
+        bot_obj = getattr(message, "bot", None)
+        if bot_obj is not None:
+            with contextlib.suppress(Exception):
+                action_kind = "upload_audio" if fmt_sig == "mp3_audio" else "upload_video"
+                _fire_bg_cb(bot_obj.send_chat_action(chat_id=message.chat.id, action=action_kind))
+        status_msg = await message.answer(
+            format_progress_text(
+                stage=ProgressStage.DOWNLOADING,
+                detail="Preparing Audio (MP3)..."
+                if fmt_sig == "mp3_audio"
+                else "Preparing Best HD...",
+                percent=0.0,
+            )
+        )
+        try:
+            enqueue_direct = getattr(job_service, "enqueue_direct_download", None)
+            if callable(enqueue_direct):
+                await enqueue_direct(
+                    user_id=payload.user_id,
+                    chat_id=message.chat.id,
+                    status_message_id=status_msg.message_id,
+                    url=source_url,
+                    prefer_audio=(fmt_sig == "mp3_audio"),
+                    format_signature=fmt_sig,
+                )
+        except FetchiumError as exc:
+            await _safe_edit_callback_message(status_msg, build_error_card(exc.user_message))
+        except Exception:
+            await _safe_edit_callback_message(
+                status_msg,
+                build_error_card("Could not queue this job. Please try again."),
+            )
         return
 
     discovery = await job_service.get_discovery(payload.job_id)

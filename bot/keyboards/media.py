@@ -3,7 +3,7 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot.services.callback_store import CallbackPayload, CallbackStore, make_callback_data
-from core.contracts.media import MediaFormat, MediaItem
+from core.contracts.media import MediaFormat, MediaItem, OutputKind
 
 
 async def build_format_keyboard(
@@ -150,6 +150,58 @@ async def build_cancel_keyboard(
             [InlineKeyboardButton(text="Cancel", callback_data=make_callback_data(cancel_tok))]
         ]
     )
+
+
+async def build_post_delivery_keyboard(
+    *,
+    store: CallbackStore,
+    user_id: int,
+    job_id: str,
+    source_url: str,
+    output_kind: OutputKind,
+    format_signature: str,
+) -> InlineKeyboardMarkup | None:
+    """Build lightweight inline action buttons placed directly below delivered media."""
+    if output_kind != OutputKind.VIDEO_MP4:
+        return None
+
+    buttons: list[InlineKeyboardButton] = []
+    mp3_tok = await store.create_token(
+        CallbackPayload(
+            user_id=user_id,
+            job_id=job_id,
+            action="alt",
+            format_signature="mp3_audio",
+            source_url=source_url,
+        ),
+        ttl_seconds=900,
+    )
+    buttons.append(
+        InlineKeyboardButton(
+            text="🎵 Audio (MP3)",
+            callback_data=make_callback_data(mp3_tok),
+        )
+    )
+
+    if format_signature not in {"best_hd", "mp4_1080p", "mp4_1440p", "mp4_2160p"}:
+        hd_tok = await store.create_token(
+            CallbackPayload(
+                user_id=user_id,
+                job_id=job_id,
+                action="alt",
+                format_signature="best_hd",
+                source_url=source_url,
+            ),
+            ttl_seconds=900,
+        )
+        buttons.append(
+            InlineKeyboardButton(
+                text="🎬 Best HD",
+                callback_data=make_callback_data(hd_tok),
+            )
+        )
+
+    return InlineKeyboardMarkup(inline_keyboard=[buttons])
 
 
 def format_list_labels(formats: list[MediaFormat]) -> list[str]:

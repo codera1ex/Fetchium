@@ -16,7 +16,7 @@ from aiogram.types import Message
 
 from bot.handlers.callbacks import handle_media_callback
 from bot.handlers.urls import handle_url_message
-from bot.services.callback_store import InMemoryCallbackStore
+from bot.services.callback_store import RedisCallbackStore
 from bot.services.delivery_transport import AiogramDeliveryTransport
 from bot.services.orchestrator import OrchestratorJobService
 from core.config import Settings
@@ -27,11 +27,15 @@ from core.contracts.media import (
     MediaItem,
     OutputKind,
     ProcessedOutput,
+    ProcessingRequest,
 )
 from core.delivery.router import HybridDeliveryRouter
 from core.logging import clear_request_context, configure_logging
+from core.providers.webpage_fallback import ResolvedWebResource, expand_short_url_with_cache
+from core.providers.ytdlp_adapter import DEFAULT_720P_FORMAT_SELECTOR, YtDlpAdapter
 from core.queue.job_queue import DiscoveryTask, ProcessingTask, RedisJobQueue
 from core.security.cookies import clear_cookies_warning_cache, resolve_operator_cookies_path
+from database.session import create_engine
 from workers.discovery_worker import process_discovery_task
 from workers.processing_worker import process_media_task
 
@@ -247,7 +251,7 @@ async def test_request_id_propagation_and_granular_timings_across_pipeline(
     redis = _MemRedis()
     repo = _MemRepo()
     queue = RedisJobQueue(redis)  # type: ignore[arg-type]
-    cb_store = InMemoryCallbackStore()
+    cb_store = RedisCallbackStore(redis)  # type: ignore[arg-type]
 
     discovery = DiscoveryResult(
         provider_id="ytdlp",
@@ -302,31 +306,23 @@ async def test_request_id_propagation_and_granular_timings_across_pipeline(
     msg.date = datetime.now(UTC)
     msg.text = "https://www.instagram.com/reel/TRACE1/"
     msg.caption = None
+    msg.bot = MagicMock(send_chat_action=AsyncMock())
     status_msg = MagicMock(spec=Message)
     status_msg.message_id = 88
     status_msg.chat = SimpleNamespace(id=55, type="private")
     status_msg.edit_text = AsyncMock()
+    status_msg.answer = AsyncMock(return_value=status_msg)
+    status_msg.bot = msg.bot
     msg.answer = AsyncMock(return_value=status_msg)
 
+    # 1. Default direct-download flow skips discovery & format menu (zero pre-action wait)
     await handle_url_message(msg, job_service=orchestrator, callback_store=cb_store)
+    adapter.discover.assert_not_awaited()
+    assert len(repo.jobs) == 0
 
-    # User taps format button on inline keyboard -> payload carries original request_id
-    sent_markup = status_msg.edit_text.call_args.kwargs["reply_markup"]
-    first_btn_data = sent_markup.inline_keyboard[0][0].callback_data
-    callback = MagicMock()
-    callback.from_user = SimpleNamespace(id=55)
-    callback.data = first_btn_data
-    callback.message = status_msg
-    callback.answer = AsyncMock()
-    await handle_media_callback(callback, callback_store=cb_store, job_service=orchestrator)
-
-    queued_task = ProcessingTask.model_validate_json(redis.lists["queue:process"][0])
-    assert queued_task.request_id is not None
-    assert queued_task.redirect_ms == 42.5
-    assert queued_task.extract_ms == 310.25
-
-    # Simulate realistic 250ms queue wait before processing worker dequeues task
-    queued_task = queued_task.model_copy(update={"enqueued_at": time.time() - 0.25})
+    direct_task = ProcessingTask.model_validate_json(redis.lists["queue:process"].pop(0))
+    assert direct_task.direct_mode is True
+    assert direct_task.request_id is not None
 
     async def _proc(req: object, _in: Path, ws: object) -> ProcessedOutput:
         kind = getattr(req, "output_kind", OutputKind.VIDEO_MP4)
@@ -343,6 +339,7 @@ async def test_request_id_propagation_and_granular_timings_across_pipeline(
     processor.probe = AsyncMock(return_value=SimpleNamespace(audio_codec=None))
     processor.process = AsyncMock(side_effect=_proc)
     bot = MagicMock()
+    bot.send_chat_action = AsyncMock()
     bot.send_video = AsyncMock(
         return_value=SimpleNamespace(
             message_id=901,
@@ -352,7 +349,58 @@ async def test_request_id_propagation_and_granular_timings_across_pipeline(
     router = HybridDeliveryRouter(transport=AiogramDeliveryTransport(bot))
 
     await process_media_task(
-        queued_task,
+        direct_task.model_copy(update={"enqueued_at": time.time() - 0.25}),
+        job_repo=repo,  # type: ignore[arg-type]
+        queue=queue,
+        registry=registry,
+        processor=processor,
+        delivery_router=router,
+        temp_root=tmp_path,
+        max_file_size_bytes=50_000_000,
+        bot=bot,
+    )
+
+    # Post-delivery lightweight inline buttons ("Audio (MP3)" & "Best HD") attached below video
+    post_markup = bot.send_video.call_args.kwargs["reply_markup"]
+    assert post_markup is not None
+    btn_texts = [b.text for b in post_markup.inline_keyboard[0]]
+    assert "🎵 Audio (MP3)" in btn_texts
+    assert "🎬 Best HD" in btn_texts
+
+    # Tapping post-delivery "Audio (MP3)" enqueues a direct MP3 job cleanly
+    alt_cb = MagicMock()
+    alt_cb.from_user = SimpleNamespace(id=55)
+    alt_cb.data = post_markup.inline_keyboard[0][0].callback_data
+    alt_cb.message = status_msg
+    alt_cb.answer = AsyncMock()
+    await handle_media_callback(alt_cb, callback_store=cb_store, job_service=orchestrator)
+    alt_task = ProcessingTask.model_validate_json(redis.lists["queue:process"].pop(0))
+    assert alt_task.direct_mode is True
+    assert alt_task.format_signature == "mp3_audio"
+    assert alt_task.prefer_audio is True
+
+    # 2. Discovery + callback -> ProcessingWorker full timing & request_id correlation
+    clear_request_context()
+    job_id_disc, _disc = await orchestrator.start_discovery(
+        user_id=55,
+        chat_id=55,
+        url="https://www.instagram.com/reel/TRACE1/",
+    )
+    await orchestrator.enqueue_processing(
+        user_id=55,
+        chat_id=55,
+        status_message_id=89,
+        job_id=job_id_disc,
+        item_index=0,
+        format_signature="mp4_720p",
+    )
+    queued_task = ProcessingTask.model_validate_json(redis.lists["queue:process"].pop(0))
+    assert queued_task.request_id is not None
+    assert queued_task.redirect_ms == 42.5
+    assert queued_task.extract_ms == 310.25
+
+    await process_media_task(
+        queued_task.model_copy(update={"enqueued_at": time.time() - 0.25}),
         job_repo=repo,  # type: ignore[arg-type]
         queue=queue,
         registry=registry,
@@ -362,7 +410,6 @@ async def test_request_id_propagation_and_granular_timings_across_pipeline(
         max_file_size_bytes=50_000_000,
     )
 
-    # Also test discovery worker timing fields directly
     dw_uuid = uuid4()
     await repo.create_job(
         job_id=dw_uuid,
@@ -385,13 +432,26 @@ async def test_request_id_propagation_and_granular_timings_across_pipeline(
         job_repo=repo,  # type: ignore[arg-type]
         queue=queue,
     )
+    await orchestrator.drain_background_tasks()
 
     events = [json.loads(line) for line in log_stream.getvalue().splitlines() if line.strip()]
-    by_name = {ev.get("event"): ev for ev in events if isinstance(ev, dict)}
+    proc_events = [
+        ev
+        for ev in events
+        if isinstance(ev, dict) and ev.get("event") == "processing_pipeline_timings"
+    ]
+    disc_events = [
+        ev for ev in events if isinstance(ev, dict) and ev.get("event") == "discovery_completed"
+    ]
+    dw_events = [
+        ev
+        for ev in events
+        if isinstance(ev, dict) and ev.get("event") == "discovery_worker_task_completed"
+    ]
 
-    disc_ev = by_name["discovery_completed"]
-    proc_ev = by_name["processing_pipeline_timings"]
-    dw_ev = by_name["discovery_worker_task_completed"]
+    disc_ev = disc_events[-1]
+    proc_ev = proc_events[-1]
+    dw_ev = dw_events[-1]
 
     assert disc_ev["request_id"] == queued_task.request_id
     assert proc_ev["request_id"] == queued_task.request_id
@@ -416,3 +476,101 @@ async def test_request_id_propagation_and_granular_timings_across_pipeline(
         assert float(proc_ev[key]) >= 0.0
     assert float(proc_ev["queue_wait_ms"]) >= 150.0
     assert float(dw_ev["queue_wait_ms"]) >= 100.0
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_format_unavailable_resilient_fallback_recovers_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import yt_dlp  # type: ignore[import-untyped]
+
+    monkeypatch.setattr("core.providers.ytdlp_adapter.validate_url", AsyncMock(return_value=None))
+    monkeypatch.setattr("core.providers.ytdlp_adapter.shutil.which", lambda _name: None)
+
+    attempts: list[dict[str, object]] = []
+
+    def _fake_dl(_self: YtDlpAdapter, _url: str, opts: dict[str, object]) -> Path:
+        attempts.append(dict(opts))
+        if len(attempts) == 1:
+            raise yt_dlp.utils.DownloadError("ERROR: Requested format is not available")
+        out = tmp_path / "xhamster_hls.mp4"
+        out.write_bytes(b"valid-video-bytes")
+        return out
+
+    monkeypatch.setattr(YtDlpAdapter, "_download_sync", _fake_dl)
+
+    adapter = YtDlpAdapter()
+    req = ProcessingRequest(
+        job_id="job-fmt-fallback",
+        provider_id="ytdlp",
+        source_url="https://example.com/hls/video",
+        selected_format=MediaFormat(
+            format_id="strict-137+140",
+            format_signature="mp4_720p",
+            label="720p MP4",
+            ext="mp4",
+            output_kind=OutputKind.VIDEO_MP4,
+        ),
+    )
+    out_path = await adapter.download(req, tmp_path)
+    assert out_path.exists()
+    assert len(attempts) == 2
+    assert attempts[1]["format"] == DEFAULT_720P_FORMAT_SELECTOR
+    assert attempts[1]["merge_output_format"] == "mp4"
+
+
+@pytest.mark.asyncio
+async def test_shortlink_redirect_redis_cache_skips_repeat_hop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kv: dict[str, str] = {}
+
+    class _RedirRedis:
+        async def get(self, k: str) -> str | None:
+            return kv.get(k)
+
+        async def set(self, k: str, v: str, ex: int | None = None) -> bool:
+            _ = ex
+            kv[k] = v
+            return True
+
+    resolve_calls = 0
+
+    async def _fake_resolve(url: str, **_kwargs: object) -> ResolvedWebResource:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        assert "pin.it" in url
+        return ResolvedWebResource(
+            final_url="https://www.pinterest.com/pin/123456789/",
+            status_code=200,
+            content_type="text/html",
+            content_length=None,
+            html=None,
+        )
+
+    monkeypatch.setattr("core.providers.webpage_fallback.resolve_redirects_safely", _fake_resolve)
+    monkeypatch.setattr(
+        "core.providers.webpage_fallback.validate_url", AsyncMock(return_value=None)
+    )
+
+    redis = _RedirRedis()
+    url1, hit1 = await expand_short_url_with_cache("https://pin.it/fast1", redis_client=redis)
+    url2, hit2 = await expand_short_url_with_cache("https://pin.it/fast1", redis_client=redis)
+
+    assert url1 == "https://www.pinterest.com/pin/123456789/"
+    assert url2 == url1
+    assert hit1 is False
+    assert hit2 is True
+    assert resolve_calls == 1
+
+
+def test_database_create_engine_min_max_pool_size_and_lifo() -> None:
+    engine = create_engine(
+        "postgresql+asyncpg://user:pass@ep-cool-pooler.us-east-2.aws.neon.tech/db",
+        min_size=3,
+        max_size=12,
+    )
+    assert engine.pool.size() == 3  # type: ignore[attr-defined]
+    assert engine.pool._max_overflow == 9  # type: ignore[attr-defined]
+    assert engine.pool._pool.use_lifo is True  # type: ignore[attr-defined]
