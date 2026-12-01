@@ -14,7 +14,7 @@ from core.contracts.media import (
     OutputKind,
     ProcessingRequest,
 )
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.base import BaseProviderAdapter, ProgressCallback
 from core.providers.webpage_fallback import build_request_headers, get_shared_http_client
 from core.security.ssrf import (
@@ -123,17 +123,17 @@ class DirectMediaAdapter(BaseProviderAdapter):
                 if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
                 else ErrorCode.UNSAFE_DESTINATION
             )
-            raise FetchiumError(code, str(exc)) from exc
+            raise MediaSaveoError(code, str(exc)) from exc
         except ValueError as exc:
-            raise FetchiumError(ErrorCode.INVALID_URL, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
         except httpx.HTTPError as exc:
-            raise FetchiumError(ErrorCode.SOURCE_UNAVAILABLE, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, str(exc)) from exc
         head_ms = round((time.perf_counter() - t_redir) * 1000.0, 2)
         redirect_ms = head_ms if response.history else 0.0
         extract_ms = head_ms
 
         if response.status_code >= 400:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.SOURCE_UNAVAILABLE,
                 f"Upstream returned HTTP {response.status_code}.",
             )
@@ -141,7 +141,7 @@ class DirectMediaAdapter(BaseProviderAdapter):
         content_length_raw = response.headers.get("content-length")
         content_length = int(content_length_raw) if content_length_raw else None
         if content_length is not None and content_length > self._max_file_size_bytes:
-            raise FetchiumError(ErrorCode.FILE_TOO_LARGE, "Remote media exceeds 2 GB limit.")
+            raise MediaSaveoError(ErrorCode.FILE_TOO_LARGE, "Remote media exceeds 2 GB limit.")
 
         ext = _extract_extension(target.url)
         if not ext:
@@ -192,7 +192,7 @@ class DirectMediaAdapter(BaseProviderAdapter):
             )
             await verify_pinned_ip(target)
         except SSRFError as exc:
-            raise FetchiumError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
 
         ext = request.selected_format.ext or "mp4"
         dest_path = workspace_dir / f"direct_media.{ext}"
@@ -216,18 +216,18 @@ class DirectMediaAdapter(BaseProviderAdapter):
                                 allow_non_standard_ports=self._allow_non_standard_ports,
                             )
                         except SSRFError as exc:
-                            raise FetchiumError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
+                            raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
                         current_url = target.url
                         continue
                     if resp.status_code >= 400:
-                        raise FetchiumError(
+                        raise MediaSaveoError(
                             ErrorCode.SOURCE_UNAVAILABLE,
                             f"Download failed with HTTP {resp.status_code}.",
                         )
                     total_raw = resp.headers.get("content-length")
                     total_bytes = int(total_raw) if total_raw else None
                     if total_bytes is not None and total_bytes > request.max_file_size_bytes:
-                        raise FetchiumError(
+                        raise MediaSaveoError(
                             ErrorCode.FILE_TOO_LARGE, "Remote media exceeds max size."
                         )
 
@@ -236,7 +236,7 @@ class DirectMediaAdapter(BaseProviderAdapter):
                         async for chunk in resp.aiter_bytes(chunk_size=65_536):
                             bytes_written += len(chunk)
                             if bytes_written > request.max_file_size_bytes:
-                                raise FetchiumError(
+                                raise MediaSaveoError(
                                     ErrorCode.FILE_TOO_LARGE,
                                     "Streamed media exceeded maximum file size.",
                                 )
@@ -245,15 +245,15 @@ class DirectMediaAdapter(BaseProviderAdapter):
                                 await progress_cb(bytes_written, total_bytes)
                     return
 
-            raise FetchiumError(ErrorCode.UNSAFE_DESTINATION, "Exceeded maximum redirect hops.")
+            raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, "Exceeded maximum redirect hops.")
 
         try:
             client = self._http_client or get_shared_http_client()
             await _stream_to_file(client)
         except httpx.HTTPError as exc:
-            raise FetchiumError(ErrorCode.SOURCE_UNAVAILABLE, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, str(exc)) from exc
 
         if not dest_path.exists() or dest_path.stat().st_size == 0:
-            raise FetchiumError(ErrorCode.PROCESSING_FAILED, "Downloaded file is empty.")
+            raise MediaSaveoError(ErrorCode.PROCESSING_FAILED, "Downloaded file is empty.")
 
         return dest_path

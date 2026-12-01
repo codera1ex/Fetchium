@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from core.contracts.media import DiscoveryCountKind, OutputKind
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
 
@@ -53,7 +53,7 @@ async def test_gallery_adapter_maps_private_post_to_access_restricted(
         return 1, b"", b"[instagram][error] Account is private; login required"
 
     adapter = GalleryDlAdapter(runner=fake_runner)
-    with pytest.raises(FetchiumError) as exc_info:
+    with pytest.raises(MediaSaveoError) as exc_info:
         await adapter.discover("https://www.instagram.com/p/Private123/")
     assert exc_info.value.code == ErrorCode.ACCESS_RESTRICTED
 
@@ -63,7 +63,7 @@ async def test_gallery_adapter_blocks_ssrf_and_supports_registry_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     adapter = GalleryDlAdapter()
-    with pytest.raises(FetchiumError) as exc_info:
+    with pytest.raises(MediaSaveoError) as exc_info:
         await adapter.discover("http://127.0.0.1/gallery")
     assert exc_info.value.code == ErrorCode.UNSAFE_DESTINATION
 
@@ -77,7 +77,7 @@ async def test_gallery_adapter_blocks_ssrf_and_supports_registry_fallback(
 
         async def discover(self, url: str, *, max_items: int = 25) -> None:
             _ = (url, max_items)
-            raise FetchiumError(ErrorCode.SOURCE_UNSUPPORTED, "No video found")
+            raise MediaSaveoError(ErrorCode.SOURCE_UNSUPPORTED, "No video found")
 
     async def fake_validate(url: str, **_kwargs: object) -> None:
         _ = url

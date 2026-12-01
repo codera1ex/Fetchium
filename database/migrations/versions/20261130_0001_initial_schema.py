@@ -1,4 +1,4 @@
-"""Initial PostgreSQL schema for Fetchium.
+"""Initial PostgreSQL schema for Media Saveo.
 
 Revision ID: 20261130_0001
 Revises:

@@ -8,7 +8,7 @@ from uuid import UUID
 
 from core.config import get_settings
 from core.contracts.media import DiscoveryCountKind, DiscoveryResult
-from core.errors.taxonomy import FetchiumError
+from core.errors.taxonomy import MediaSaveoError
 from core.logging import (
     bind_request_context,
     clear_request_context,
@@ -188,7 +188,7 @@ async def process_discovery_task(
             total_ms=round(queue_wait_ms + discovery_ms, 2),
         )
         return result
-    except FetchiumError:
+    except MediaSaveoError:
         await _purge_discovery_records(
             job_repo=job_repo,
             queue=queue,

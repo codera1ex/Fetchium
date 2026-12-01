@@ -52,7 +52,7 @@ async def handle_inline_query(
                     description="Example: @Bot https://example.com/video",
                     input_message_content=InputTextMessageContent(
                         message_text=(
-                            "<b>Fetchium Inline</b>\n"
+                            "<b>Media Saveo Inline</b>\n"
                             "<blockquote>Paste a public HTTP/HTTPS link after the bot username "
                             "to fetch or share cached media.</blockquote>"
                         )

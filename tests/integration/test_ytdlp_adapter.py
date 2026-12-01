@@ -8,7 +8,7 @@ import pytest
 import yt_dlp  # type: ignore[import-untyped]
 
 from core.contracts.media import DiscoveryCountKind
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.ytdlp_adapter import YtDlpAdapter
 
 
@@ -89,7 +89,7 @@ async def test_ytdlp_maps_drm_and_private_errors_to_access_restricted() -> None:
     with (
         patch("core.providers.ytdlp_adapter.validate_url", return_value=None),
         patch.object(YtDlpAdapter, "_extract_info_sync", fake_extract),
-        pytest.raises(FetchiumError) as exc_info,
+        pytest.raises(MediaSaveoError) as exc_info,
     ):
         await adapter.discover("https://example.com/protected")
 

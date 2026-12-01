@@ -15,7 +15,7 @@ from core.contracts.media import (
     OutputKind,
     ProcessingRequest,
 )
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.processing.ffmpeg_processor import default_subprocess_runner
 from core.providers.base import BaseProviderAdapter, ProgressCallback
 from core.providers.webpage_fallback import (
@@ -44,13 +44,13 @@ _GALLERY_RESTRICTED_MARKERS = (
 RunnerFn = Callable[[list[str], int], Awaitable[tuple[int, bytes, bytes]]]
 
 
-def _classify_gallery_error(stderr_text: str) -> FetchiumError:
+def _classify_gallery_error(stderr_text: str) -> MediaSaveoError:
     lowered = stderr_text.lower()
     if any(marker in lowered for marker in _GALLERY_RESTRICTED_MARKERS):
-        return FetchiumError(ErrorCode.ACCESS_RESTRICTED, stderr_text)
+        return MediaSaveoError(ErrorCode.ACCESS_RESTRICTED, stderr_text)
     if "unsupported" in lowered or "no suitable extractor" in lowered:
-        return FetchiumError(ErrorCode.SOURCE_UNSUPPORTED, stderr_text)
-    return FetchiumError(ErrorCode.SOURCE_UNAVAILABLE, stderr_text)
+        return MediaSaveoError(ErrorCode.SOURCE_UNSUPPORTED, stderr_text)
+    return MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, stderr_text)
 
 
 class GalleryDlAdapter(BaseProviderAdapter):
@@ -106,7 +106,7 @@ class GalleryDlAdapter(BaseProviderAdapter):
     async def _try_webpage_fallback(self, url: str) -> DiscoveryResult | None:
         if not (is_pinterest_url(url) or is_instagram_url(url)):
             return None
-        with contextlib.suppress(FetchiumError):
+        with contextlib.suppress(MediaSaveoError):
             fallback = await discover_webpage_fallback(
                 url,
                 allow_non_standard_ports=self._allow_non_standard_ports,
@@ -129,9 +129,9 @@ class GalleryDlAdapter(BaseProviderAdapter):
                 if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
                 else ErrorCode.UNSAFE_DESTINATION
             )
-            raise FetchiumError(code, str(exc)) from exc
+            raise MediaSaveoError(code, str(exc)) from exc
         except ValueError as exc:
-            raise FetchiumError(ErrorCode.INVALID_URL, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
 
         target_url = norm.normalized_url
         redirect_ms = 0.0
@@ -155,7 +155,7 @@ class GalleryDlAdapter(BaseProviderAdapter):
             if fallback is not None:
                 fb_ms = round((time.perf_counter() - t_extract) * 1000.0, 2)
                 return fallback.model_copy(update={"redirect_ms": redirect_ms, "extract_ms": fb_ms})
-            raise FetchiumError(ErrorCode.SOURCE_UNAVAILABLE, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, str(exc)) from exc
 
         if returncode != 0:
             classified = _classify_gallery_error(stderr.decode("utf-8", errors="replace"))
@@ -259,7 +259,7 @@ class GalleryDlAdapter(BaseProviderAdapter):
                 allow_non_standard_ports=self._allow_non_standard_ports,
             )
         except SSRFError as exc:
-            raise FetchiumError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
 
         cmd = self._build_base_cmd(request.source_url, range_end=self._max_images)
         cmd[1:1] = ["-D", str(workspace_dir)]
@@ -270,5 +270,5 @@ class GalleryDlAdapter(BaseProviderAdapter):
 
         files = sorted(p for p in workspace_dir.rglob("*") if p.is_file())
         if not files:
-            raise FetchiumError(ErrorCode.NO_MEDIA_FOUND, "No images were downloaded.")
+            raise MediaSaveoError(ErrorCode.NO_MEDIA_FOUND, "No images were downloaded.")
         return files[0]

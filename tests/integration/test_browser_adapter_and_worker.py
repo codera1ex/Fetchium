@@ -10,7 +10,7 @@ from uuid import uuid4
 import pytest
 
 from core.contracts.media import DiscoveryCountKind
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.browser_adapter import BrowserDiscoveryAdapter
 from core.queue.job_queue import DiscoveryTask
 from workers.browser_worker import process_browser_discovery_task
@@ -139,7 +139,7 @@ async def test_browser_adapter_maps_drm_to_access_restricted_and_cleans_up(
         return browser
 
     adapter = BrowserDiscoveryAdapter(browser_launcher=launcher)
-    with pytest.raises(FetchiumError) as exc_info:
+    with pytest.raises(MediaSaveoError) as exc_info:
         await adapter.discover("https://example.com/protected")
 
     assert exc_info.value.code == ErrorCode.ACCESS_RESTRICTED
@@ -170,7 +170,7 @@ async def test_browser_adapter_enforces_timeout_and_cleans_up(
         return browser
 
     adapter = BrowserDiscoveryAdapter(timeout_seconds=0.05, browser_launcher=launcher)  # type: ignore[arg-type]
-    with pytest.raises(FetchiumError) as exc_info:
+    with pytest.raises(MediaSaveoError) as exc_info:
         await adapter.discover("https://example.com/slow")
 
     assert exc_info.value.code == ErrorCode.JOB_TIMEOUT

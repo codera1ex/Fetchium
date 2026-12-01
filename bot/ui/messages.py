@@ -21,7 +21,7 @@ def build_start_message(first_name: str | None) -> str:
     """Return the /start welcome card formatted in crisp Telegram HTML."""
     safe_name = escape(first_name) if first_name else "there"
     return (
-        f"✨ <b>Fetchium Media Bot</b>\n"
+        f"✨ <b>Media Saveo Bot</b>\n"
         f"Welcome, <b>{safe_name}</b>.\n\n"
         "<blockquote>"
         "Paste any public video, audio, or photo link to inspect formats "
@@ -37,7 +37,7 @@ def build_start_message(first_name: str | None) -> str:
 def build_help_message() -> str:
     """Return the /help usage guide formatted in clean Telegram HTML."""
     return (
-        "📘 <b>Fetchium — Help &amp; Usage</b>\n\n"
+        "📘 <b>Media Saveo — Help &amp; Usage</b>\n\n"
         "<b>How it works</b>\n"
         "1. Send any public webpage or direct media URL.\n"
         "2. Pick the item (if multiple) and desired quality or audio format.\n"
@@ -61,7 +61,7 @@ def build_channel_locked_card(channel_url: str | None) -> str:
     return (
         "🔒 <b>Channel Membership Required</b>\n\n"
         "<blockquote>"
-        "To keep Fetchium fast and free, please join our channel before using the bot.\n"
+        "To keep Media Saveo fast and free, please join our channel before using the bot.\n"
         f"{hint}"
         "</blockquote>"
     )

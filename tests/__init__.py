@@ -1,1 +1,1 @@
-"""Test suite for Fetchium."""
+"""Test suite for Media Saveo."""

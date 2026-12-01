@@ -9,7 +9,7 @@ from typing import Any, Protocol
 from core.cache.media_cache import CachedMediaEntry, TwoTierMediaCache
 from core.contracts.media import ProcessedOutput
 from core.delivery.mtproto_client import BotTokenMTProtoUploader, MTProtoProgressCallback
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.logging import get_logger
 
 logger = get_logger("core.delivery.router")
@@ -133,12 +133,12 @@ class HybridDeliveryRouter:
         if output.file_size_bytes <= 0 or any(
             not p.exists() or p.stat().st_size == 0 for p in paths_to_check
         ):
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.PROCESSING_FAILED,
                 "Processed media output file is missing or empty.",
             )
         if output.file_size_bytes > self._max_file_size_bytes:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.FILE_TOO_LARGE,
                 f"File size {output.file_size_bytes} exceeds 2 GB limit.",
             )
@@ -172,7 +172,7 @@ class HybridDeliveryRouter:
             )
 
         if self._mtproto is None:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.FILE_TOO_LARGE,
                 "File exceeds 50 MB Bot API limit and Bot-Token MTProto is not configured.",
             )

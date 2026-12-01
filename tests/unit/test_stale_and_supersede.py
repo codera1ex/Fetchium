@@ -22,7 +22,7 @@ from core.contracts.media import (
     ProcessedOutput,
 )
 from core.delivery.router import DeliveryResult
-from core.errors.taxonomy import FetchiumError
+from core.errors.taxonomy import MediaSaveoError
 from core.queue.job_queue import DiscoveryTask, ProcessingTask, RedisJobQueue, is_request_stale
 from workers.browser_worker import process_browser_discovery_task
 from workers.discovery_worker import process_discovery_task
@@ -495,7 +495,7 @@ async def test_same_user_supersedes_old_link_while_multi_user_stays_concurrent(
     assert repo.jobs[UUID(j_other_str)].status == "QUEUED"
 
     # Old job button enqueue fails cleanly
-    with pytest.raises(FetchiumError):
+    with pytest.raises(MediaSaveoError):
         await orchestrator.enqueue_processing(
             user_id=101,
             chat_id=-100777,

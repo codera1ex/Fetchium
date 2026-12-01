@@ -12,7 +12,7 @@ import yt_dlp  # type: ignore[import-untyped]
 from bot.services.delivery_transport import AiogramDeliveryTransport
 from core.contracts.media import MediaFormat, OutputKind, ProcessedOutput, ProcessingRequest
 from core.delivery.router import HybridDeliveryRouter
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.processing.ffmpeg_processor import FFmpegProcessor
 from core.processing.workspace import JobWorkspace
 from core.providers.format_normalizer import normalize_ytdlp_formats
@@ -132,14 +132,14 @@ async def test_ffmpeg_rejects_audio_only_video_input_and_router_rejects_empty_ou
             ),
             output_kind=OutputKind.VIDEO_MP4,
         )
-        with pytest.raises(FetchiumError) as exc_info:
+        with pytest.raises(MediaSaveoError) as exc_info:
             await processor.process(req, bad_in, ws)
         assert exc_info.value.code == ErrorCode.FORMAT_UNAVAILABLE
 
     empty_file = tmp_path / "empty.mp4"
     empty_file.write_bytes(b"")
     router = HybridDeliveryRouter(transport=AiogramDeliveryTransport(MagicMock()))
-    with pytest.raises(FetchiumError) as deliver_exc:
+    with pytest.raises(MediaSaveoError) as deliver_exc:
         await router.deliver_file(
             chat_id=1,
             url_hash="h1",
@@ -226,7 +226,7 @@ async def test_processing_worker_switches_to_fallback_when_video_stream_missing(
         req: ProcessingRequest, _raw: Path, _ws: JobWorkspace
     ) -> ProcessedOutput:
         if req.selected_format.format_id == "V_HLSV3_MOBILE-293":
-            raise FetchiumError(ErrorCode.FORMAT_UNAVAILABLE, "no video stream")
+            raise MediaSaveoError(ErrorCode.FORMAT_UNAVAILABLE, "no video stream")
         return ProcessedOutput(
             file_path=out_ok,
             output_kind=OutputKind.VIDEO_MP4,

@@ -16,7 +16,7 @@ from core.contracts.media import (
     MediaItem,
     ProcessingRequest,
 )
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.logging import get_logger
 from core.providers.base import BaseProviderAdapter, ProgressCallback
 from core.providers.format_normalizer import normalize_ytdlp_formats
@@ -167,21 +167,21 @@ def _resolve_nonempty_download(downloaded_path: Path, workspace_dir: Path) -> Pa
     raise yt_dlp.utils.DownloadError("ERROR: The downloaded file is empty")
 
 
-def _classify_ytdlp_error(exc: Exception) -> FetchiumError:
+def _classify_ytdlp_error(exc: Exception) -> MediaSaveoError:
     msg = str(exc).lower()
     if any(marker in msg for marker in _RESTRICTED_MARKERS):
-        return FetchiumError(ErrorCode.ACCESS_RESTRICTED, str(exc))
+        return MediaSaveoError(ErrorCode.ACCESS_RESTRICTED, str(exc))
     if "unsupported url" in msg:
-        return FetchiumError(ErrorCode.SOURCE_UNSUPPORTED, str(exc))
+        return MediaSaveoError(ErrorCode.SOURCE_UNSUPPORTED, str(exc))
     if "timed out" in msg or "timeout" in msg:
-        return FetchiumError(ErrorCode.JOB_TIMEOUT, str(exc))
+        return MediaSaveoError(ErrorCode.JOB_TIMEOUT, str(exc))
     if (
         "requested format is not available" in msg
         or "no video formats found" in msg
         or "no video could be found" in msg
     ):
-        return FetchiumError(ErrorCode.FORMAT_UNAVAILABLE, str(exc))
-    return FetchiumError(ErrorCode.SOURCE_UNAVAILABLE, str(exc))
+        return MediaSaveoError(ErrorCode.FORMAT_UNAVAILABLE, str(exc))
+    return MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, str(exc))
 
 
 class YtDlpAdapter(BaseProviderAdapter):
@@ -263,7 +263,9 @@ class YtDlpAdapter(BaseProviderAdapter):
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
             if not isinstance(info, dict):
-                raise FetchiumError(ErrorCode.PROCESSING_FAILED, "yt-dlp returned empty metadata.")
+                raise MediaSaveoError(
+                    ErrorCode.PROCESSING_FAILED, "yt-dlp returned empty metadata."
+                )
             duration_raw = info.get("duration")
             self._last_download_metadata: dict[str, Any] = {
                 "title": str(info.get("title") or info.get("fulltitle") or "").strip()[:512],
@@ -290,9 +292,9 @@ class YtDlpAdapter(BaseProviderAdapter):
                 if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
                 else ErrorCode.UNSAFE_DESTINATION
             )
-            raise FetchiumError(code, str(exc)) from exc
+            raise MediaSaveoError(code, str(exc)) from exc
         except ValueError as exc:
-            raise FetchiumError(ErrorCode.INVALID_URL, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
 
         t_start = time.perf_counter()
         target_url = norm.normalized_url
@@ -337,7 +339,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                 timeout=self._discover_timeout,
             )
         except TimeoutError as exc:
-            raise FetchiumError(ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out.") from exc
+            raise MediaSaveoError(ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out.") from exc
         except yt_dlp.utils.DownloadError as exc:
             classified = _classify_ytdlp_error(exc)
             if is_pinterest_url(target_url) and classified.code in {
@@ -346,7 +348,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                 ErrorCode.SOURCE_UNAVAILABLE,
                 ErrorCode.FORMAT_UNAVAILABLE,
             }:
-                with contextlib.suppress(FetchiumError):
+                with contextlib.suppress(MediaSaveoError):
                     pin_fallback = await discover_webpage_fallback(
                         target_url,
                         allow_non_standard_ports=self._allow_non_standard_ports,
@@ -367,7 +369,7 @@ class YtDlpAdapter(BaseProviderAdapter):
         )
 
         if not info and is_pinterest_url(target_url):
-            with contextlib.suppress(FetchiumError):
+            with contextlib.suppress(MediaSaveoError):
                 pin_fallback = await discover_webpage_fallback(
                     target_url,
                     allow_non_standard_ports=self._allow_non_standard_ports,
@@ -502,7 +504,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                     total_raw = resp.headers.get("content-length")
                     total_bytes = int(total_raw) if total_raw and total_raw.isdigit() else None
                     if total_bytes is not None and total_bytes > request.max_file_size_bytes:
-                        raise FetchiumError(
+                        raise MediaSaveoError(
                             ErrorCode.FILE_TOO_LARGE, "Remote media exceeds max size."
                         )
                     written = 0
@@ -511,7 +513,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                             written += len(chunk)
                             if written > request.max_file_size_bytes:
                                 dest_path.unlink(missing_ok=True)
-                                raise FetchiumError(
+                                raise MediaSaveoError(
                                     ErrorCode.FILE_TOO_LARGE,
                                     "Streamed media exceeded maximum file size.",
                                 )
@@ -521,7 +523,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                     if dest_path.exists() and dest_path.stat().st_size > 0:
                         return dest_path
                     return None
-        except FetchiumError as exc:
+        except MediaSaveoError as exc:
             if exc.code == ErrorCode.FILE_TOO_LARGE:
                 raise
             dest_path.unlink(missing_ok=True)
@@ -545,7 +547,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                 allow_non_standard_ports=self._allow_non_standard_ports,
             )
         except SSRFError as exc:
-            raise FetchiumError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
 
         download_url = request.source_url
         if is_pin_shortlink(download_url):
@@ -669,12 +671,12 @@ class YtDlpAdapter(BaseProviderAdapter):
                     try:
                         downloaded_path = await _execute_attempt(fmt_retry_opts)
                         if downloaded_path.stat().st_size > request.max_file_size_bytes:
-                            raise FetchiumError(
+                            raise MediaSaveoError(
                                 ErrorCode.FILE_TOO_LARGE, "Downloaded file exceeds max size limit."
                             )
                         return downloaded_path
                     except TimeoutError as fmt_to_exc:
-                        raise FetchiumError(
+                        raise MediaSaveoError(
                             ErrorCode.JOB_TIMEOUT, "Media download timed out."
                         ) from fmt_to_exc
                     except yt_dlp.utils.DownloadError as fmt_dl_exc:
@@ -684,7 +686,9 @@ class YtDlpAdapter(BaseProviderAdapter):
 
             if not is_transient_range_or_conn_error(exc):
                 if isinstance(exc, TimeoutError):
-                    raise FetchiumError(ErrorCode.JOB_TIMEOUT, "Media download timed out.") from exc
+                    raise MediaSaveoError(
+                        ErrorCode.JOB_TIMEOUT, "Media download timed out."
+                    ) from exc
                 raise _classify_ytdlp_error(exc) from exc
 
             logger.warning(
@@ -729,7 +733,7 @@ class YtDlpAdapter(BaseProviderAdapter):
             except (TimeoutError, yt_dlp.utils.DownloadError) as retry_exc:
                 if not is_transient_range_or_conn_error(retry_exc):
                     if isinstance(retry_exc, TimeoutError):
-                        raise FetchiumError(
+                        raise MediaSaveoError(
                             ErrorCode.JOB_TIMEOUT, "Media download timed out."
                         ) from retry_exc
                     raise _classify_ytdlp_error(retry_exc) from retry_exc
@@ -743,13 +747,15 @@ class YtDlpAdapter(BaseProviderAdapter):
                 try:
                     downloaded_path = await _execute_attempt(_build_retry_opts(hls_ffmpeg=True))
                 except TimeoutError as hls_exc:
-                    raise FetchiumError(
+                    raise MediaSaveoError(
                         ErrorCode.JOB_TIMEOUT, "Media download timed out."
                     ) from hls_exc
                 except yt_dlp.utils.DownloadError as hls_exc:
                     raise _classify_ytdlp_error(hls_exc) from hls_exc
 
         if downloaded_path.stat().st_size > request.max_file_size_bytes:
-            raise FetchiumError(ErrorCode.FILE_TOO_LARGE, "Downloaded file exceeds max size limit.")
+            raise MediaSaveoError(
+                ErrorCode.FILE_TOO_LARGE, "Downloaded file exceeds max size limit."
+            )
 
         return downloaded_path

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from core.contracts.media import ClipRange, MediaFormat, OutputKind, ProcessingRequest
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.processing.ffmpeg_processor import FFmpegProcessor, MediaProbeResult
 from core.processing.workspace import JobWorkspace, sanitize_filename
 
@@ -142,7 +142,7 @@ async def test_ffmpeg_missing_input_raises_processing_failed(tmp_path: Path) -> 
             source_url="https://example.com/v",
             selected_format=fmt,
         )
-        with pytest.raises(FetchiumError) as exc_info:
+        with pytest.raises(MediaSaveoError) as exc_info:
             await processor.process(req, ws.safe_path("nonexistent.mp4"), ws)
         assert exc_info.value.code == ErrorCode.PROCESSING_FAILED
 
@@ -220,6 +220,6 @@ async def test_ffmpeg_webp_image_normalizes_to_jpg_and_rejects_html(tmp_path: Pa
         # 2. HTML spoofed with .jpg extension -> rejected with PROCESSING_FAILED
         bad_html = ws.safe_path("fake.jpg")
         bad_html.write_bytes(b"<!DOCTYPE html><html><body>Access denied</body></html>")
-        with pytest.raises(FetchiumError) as exc_info:
+        with pytest.raises(MediaSaveoError) as exc_info:
             await processor.process(req, bad_html, ws)
         assert exc_info.value.code == ErrorCode.PROCESSING_FAILED

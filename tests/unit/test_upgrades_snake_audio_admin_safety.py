@@ -265,9 +265,10 @@ async def test_admin_start_alert_rbac_stats_and_broadcast_confirmation() -> None
 
     start_msg = MagicMock(spec=Message)
     start_msg.from_user = SimpleNamespace(id=123, first_name="Alice", username="alice_tg")
-    start_msg.chat = SimpleNamespace(id=123)
+    start_msg.chat = SimpleNamespace(id=123, type="private")
     start_msg.bot = bot
     start_msg.answer = AsyncMock()
+    start_msg.answer_photo = AsyncMock()
 
     await handle_start(
         start_msg,

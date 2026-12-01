@@ -5,7 +5,7 @@ import contextlib
 import httpx
 
 from core.contracts.media import DiscoveryCountKind, DiscoveryResult
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.base import BaseProviderAdapter
 from core.providers.webpage_fallback import (
     discover_webpage_fallback,
@@ -35,7 +35,7 @@ class ProviderRegistry:
         for adapter in self._adapters:
             if adapter.can_handle(url):
                 return adapter
-        raise FetchiumError(
+        raise MediaSaveoError(
             ErrorCode.SOURCE_UNSUPPORTED,
             "No provider adapter matched the submitted URL.",
         )
@@ -47,7 +47,7 @@ class ProviderRegistry:
         max_items: int = 25,
     ) -> DiscoveryResult:
         """Try matching adapters in order, then redirect/HTML og:image fallback."""
-        last_error: FetchiumError | None = None
+        last_error: MediaSaveoError | None = None
         for adapter in self._adapters:
             if not adapter.can_handle(url):
                 continue
@@ -55,7 +55,7 @@ class ProviderRegistry:
                 result = await adapter.discover(url, max_items=max_items)
                 if result.count_kind != DiscoveryCountKind.ZERO:
                     return result
-            except FetchiumError as exc:
+            except MediaSaveoError as exc:
                 if exc.code in {ErrorCode.INVALID_URL, ErrorCode.UNSAFE_DESTINATION}:
                     raise
                 if exc.code == ErrorCode.ACCESS_RESTRICTED and not (
@@ -64,7 +64,7 @@ class ProviderRegistry:
                     raise
                 last_error = exc
             except OSError as exc:
-                last_error = FetchiumError(ErrorCode.SOURCE_UNAVAILABLE, str(exc))
+                last_error = MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, str(exc))
 
         if last_error is None or last_error.code in {
             ErrorCode.SOURCE_UNSUPPORTED,
@@ -73,7 +73,7 @@ class ProviderRegistry:
             ErrorCode.NO_MEDIA_FOUND,
             ErrorCode.ACCESS_RESTRICTED,
         }:
-            with contextlib.suppress(FetchiumError):
+            with contextlib.suppress(MediaSaveoError):
                 fallback = await discover_webpage_fallback(
                     url,
                     max_redirect_hops=self._max_redirect_hops,
@@ -85,14 +85,14 @@ class ProviderRegistry:
 
         if last_error is not None:
             raise last_error
-        raise FetchiumError(ErrorCode.NO_MEDIA_FOUND, "No downloadable media found.")
+        raise MediaSaveoError(ErrorCode.NO_MEDIA_FOUND, "No downloadable media found.")
 
     def get_by_id(self, provider_id: str) -> BaseProviderAdapter:
         """Return an adapter by its provider_id."""
         for adapter in self._adapters:
             if adapter.provider_id == provider_id:
                 return adapter
-        raise FetchiumError(
+        raise MediaSaveoError(
             ErrorCode.SOURCE_UNSUPPORTED,
             f"Unknown provider_id: {provider_id}",
         )

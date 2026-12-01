@@ -8,7 +8,7 @@ import pytest
 
 from bot.handlers.urls import handle_url_message
 from bot.services.orchestrator import OrchestratorJobService
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.security.ssrf import ValidatedTarget
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -90,7 +90,7 @@ async def test_orchestrator_redacts_url_in_db_and_marks_failed_on_error(
 
     adapter = MagicMock()
     adapter.discover = AsyncMock(
-        side_effect=FetchiumError(ErrorCode.ACCESS_RESTRICTED, "Private video")
+        side_effect=MediaSaveoError(ErrorCode.ACCESS_RESTRICTED, "Private video")
     )
     registry = MagicMock()
     registry.resolve.return_value = adapter
@@ -102,7 +102,7 @@ async def test_orchestrator_redacts_url_in_db_and_marks_failed_on_error(
         registry=registry,
     )
 
-    with pytest.raises(FetchiumError) as exc_info:
+    with pytest.raises(MediaSaveoError) as exc_info:
         await svc.start_discovery(
             user_id=10,
             chat_id=10,

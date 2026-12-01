@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from bot.services.job_facade import JobStatusSnapshot
 from core.contracts.media import DiscoveryCountKind, DiscoveryResult, MediaFormat, MediaItem
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.logging import bind_request_context, current_request_id, get_logger
 from core.providers.registry import ProviderRegistry
 from core.providers.webpage_fallback import expand_short_url_with_cache, is_pin_shortlink
@@ -117,7 +117,7 @@ class OrchestratorJobService:
             )
             allowed = await res if inspect.isawaitable(res) else res
             if allowed is False:
-                raise FetchiumError(
+                raise MediaSaveoError(
                     ErrorCode.PROCESSING_FAILED,
                     "Per-user rate limit exceeded.",
                     user_message="Too many requests right now. Please wait a moment and try again.",
@@ -128,7 +128,7 @@ class OrchestratorJobService:
             res = overload_fn(self._max_queue_depth)
             overloaded = await res if inspect.isawaitable(res) else res
             if overloaded is True:
-                raise FetchiumError(
+                raise MediaSaveoError(
                     ErrorCode.SOURCE_UNAVAILABLE,
                     "Global queue depth cap reached.",
                     user_message="Server busy, please try again in a moment.",
@@ -237,9 +237,9 @@ class OrchestratorJobService:
                 if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
                 else ErrorCode.UNSAFE_DESTINATION
             )
-            raise FetchiumError(code, str(exc)) from exc
+            raise MediaSaveoError(code, str(exc)) from exc
         except ValueError as exc:
-            raise FetchiumError(ErrorCode.INVALID_URL, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
         validate_ms = round((time.perf_counter() - t_val) * 1000.0, 2)
 
         await self.supersede_user_jobs(user_id=user_id)
@@ -309,7 +309,7 @@ class OrchestratorJobService:
                 else round(disc_extract_ms if disc_extract_ms > 0.0 else measured_extract_ms, 2)
             )
             if await self._is_cancelled_safe(job_id):
-                raise FetchiumError(
+                raise MediaSaveoError(
                     ErrorCode.PROCESSING_FAILED,
                     "Job was superseded while discovering.",
                     user_message="Superseded by your newer link.",
@@ -345,7 +345,7 @@ class OrchestratorJobService:
                 discovery_ms=discovery_ms,
             )
             return job_id, discovery
-        except FetchiumError:
+        except MediaSaveoError:
             await self._purge_job_records(job_id=job_id, url_hash=norm.url_hash)
             raise
         except Exception:
@@ -398,7 +398,7 @@ class OrchestratorJobService:
     ) -> None:
         if await self._is_cancelled_safe(job_id):
             await self._purge_job_records(job_id=job_id, keep_cancel_flag=True)
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.PROCESSING_FAILED,
                 "Job was cancelled or superseded.",
                 user_message="This request was superseded by a newer link.",
@@ -415,7 +415,7 @@ class OrchestratorJobService:
                         url_hash=owned_url_hash,
                         keep_cancel_flag=True,
                     )
-                    raise FetchiumError(
+                    raise MediaSaveoError(
                         ErrorCode.PROCESSING_FAILED,
                         "Job is no longer active.",
                         user_message="This request was superseded by a newer link.",
@@ -429,7 +429,7 @@ class OrchestratorJobService:
             overloaded = await res if inspect.isawaitable(res) else res
             if overloaded is True:
                 await self._purge_job_records(job_id=job_id, url_hash=owned_url_hash)
-                raise FetchiumError(
+                raise MediaSaveoError(
                     ErrorCode.SOURCE_UNAVAILABLE,
                     "Global queue depth cap reached.",
                     user_message="Server busy, please try again in a moment.",
@@ -442,7 +442,7 @@ class OrchestratorJobService:
         )
         if not acquired:
             await self._purge_job_records(job_id=job_id, url_hash=owned_url_hash)
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.PROCESSING_FAILED,
                 "Too many concurrent jobs.",
                 user_message="You have reached the maximum concurrent jobs limit. Please wait.",
@@ -523,9 +523,9 @@ class OrchestratorJobService:
                 if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
                 else ErrorCode.UNSAFE_DESTINATION
             )
-            raise FetchiumError(code, str(exc)) from exc
+            raise MediaSaveoError(code, str(exc)) from exc
         except ValueError as exc:
-            raise FetchiumError(ErrorCode.INVALID_URL, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
 
         target_url = norm.normalized_url
         target_hash = norm.url_hash
@@ -562,7 +562,7 @@ class OrchestratorJobService:
             max_concurrent=self._max_concurrent,
         )
         if not acquired:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.PROCESSING_FAILED,
                 "Too many concurrent jobs.",
                 user_message="You have reached the maximum concurrent jobs limit. Please wait.",

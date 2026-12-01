@@ -29,7 +29,7 @@ from core.contracts.media import (
     MediaItem,
     OutputKind,
 )
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 
 
 class _FakeClock:
@@ -295,8 +295,8 @@ async def test_url_intake_multi_video_never_auto_picks_and_handles_errors() -> N
     assert "Found 6 media items" in status_msg.edit_text.call_args.args[0]
     assert edit_kwargs["reply_markup"] is not None
 
-    # FetchiumError renders user-safe error card
-    svc.error_to_raise = FetchiumError(ErrorCode.ACCESS_RESTRICTED, "raw internal traceback")
+    # MediaSaveoError renders user-safe error card
+    svc.error_to_raise = MediaSaveoError(ErrorCode.ACCESS_RESTRICTED, "raw internal traceback")
     await handle_url_message(msg, job_service=svc, callback_store=store)
     err_text = status_msg.edit_text.call_args.args[0]
     assert "DRM-protected" in err_text

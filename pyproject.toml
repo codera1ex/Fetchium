@@ -3,7 +3,7 @@ requires = ["setuptools>=69.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "fetchium"
+name = "mediasaveo"
 version = "0.1.0"
 description = "Telegram Universal Media Extractor Bot"
 readme = "README.md"
@@ -36,6 +36,9 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["bot*", "core*", "workers*", "database*"]
+
+[tool.setuptools.package-data]
+bot = ["assets/*.jpg", "assets/*.png"]
 
 [tool.ruff]
 target-version = "py312"

@@ -11,7 +11,7 @@ from bot.services.delivery_transport import AiogramDeliveryTransport
 from core.cache.media_cache import CachedMediaEntry, TwoTierMediaCache
 from core.contracts.media import OutputKind, ProcessedOutput
 from core.delivery.router import HybridDeliveryRouter
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 
 
 class _FakeRedisCache:
@@ -216,7 +216,7 @@ async def test_hybrid_delivery_routes_bot_api_vs_mtproto_vs_oversize(tmp_path: P
         output_kind=OutputKind.VIDEO_MP4,
         file_size_bytes=2500 * 1024 * 1024,
     )
-    with pytest.raises(FetchiumError) as exc_info:
+    with pytest.raises(MediaSaveoError) as exc_info:
         await router.deliver_file(
             chat_id=1,
             url_hash="h_huge",

@@ -24,7 +24,7 @@ from core.contracts.media import MediaFormat, OutputKind, ProcessedOutput, Proce
 from core.delivery.auto_delete import schedule_message_autodelete
 from core.delivery.mtproto_client import BotTokenMTProtoUploader, is_mtproto_configured
 from core.delivery.router import HybridDeliveryRouter
-from core.errors.taxonomy import ErrorCode, FetchiumError, get_user_safe_message
+from core.errors.taxonomy import ErrorCode, MediaSaveoError, get_user_safe_message
 from core.logging import (
     bind_request_context,
     clear_request_context,
@@ -156,7 +156,7 @@ async def process_media_task(
                 if inspect.isawaitable(res):
                     await res
         safe_jid = sanitize_filename(task.job_id, max_length=64)
-        for root in {temp_root, Path("/dev/shm/fetchium/jobs")}:
+        for root in {temp_root, Path("/dev/shm/mediasaveo/jobs")}:
             with contextlib.suppress(OSError):
                 shutil.rmtree(root / safe_jid, ignore_errors=True)
 
@@ -267,7 +267,7 @@ async def process_media_task(
             provider_id_hint = job.provider_id
             item = next((it for it in job.media_items if it.item_index == task.item_index), None)
             if item is None:
-                raise FetchiumError(ErrorCode.NO_MEDIA_FOUND, "Selected media item not found.")
+                raise MediaSaveoError(ErrorCode.NO_MEDIA_FOUND, "Selected media item not found.")
 
             item_title = item.title
             item_source_url = item.source_media_url
@@ -291,7 +291,7 @@ async def process_media_task(
                 )
 
         if selected_fmt is None:
-            raise FetchiumError(ErrorCode.FORMAT_UNAVAILABLE, "Selected format not available.")
+            raise MediaSaveoError(ErrorCode.FORMAT_UNAVAILABLE, "Selected format not available.")
 
         classification = classify_source(
             normalized_url,
@@ -565,7 +565,7 @@ async def process_media_task(
                 )
                 download_ms += dl_ms_run
                 mux_ms += mux_ms_run
-            except FetchiumError as exc:
+            except MediaSaveoError as exc:
                 if await queue.is_cancelled(task.job_id):
                     raise JobCancelledError() from exc
                 recovered = False
@@ -773,9 +773,9 @@ async def process_media_task(
             await _emit("Superseded", detail=sup_msg, completed=True)
         else:
             await _emit("Cancelled", detail="Cancelled at user request.", completed=True)
-    except FetchiumError as exc:
+    except MediaSaveoError as exc:
         logger.warning(
-            "processing_worker_fetchium_error",
+            "processing_worker_mediasaveo_error",
             job_id=task.job_id,
             error_code=exc.code.value,
             error=str(exc),

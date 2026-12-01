@@ -122,7 +122,7 @@ async def run_cleanup_worker(interval_seconds: int = 900) -> None:
                         settings.job_temp_root,
                         ttl_seconds=settings.job_temp_ttl_seconds,
                     )
-                    shm_root = Path("/dev/shm/fetchium/jobs")
+                    shm_root = Path("/dev/shm/mediasaveo/jobs")
                     if shm_root.exists():
                         removed += reap_orphaned_workspaces(
                             shm_root,

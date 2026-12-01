@@ -22,7 +22,7 @@ from bot.ui.messages import (
     build_single_item_card,
 )
 from bot.ui.progress import ProgressStage, format_progress_text
-from core.errors.taxonomy import FetchiumError
+from core.errors.taxonomy import MediaSaveoError
 from core.logging import bind_request_context, clear_request_context
 
 router = Router(name="callbacks")
@@ -181,7 +181,7 @@ async def _dispatch_callback_payload(
                     prefer_audio=(fmt_sig == "mp3_audio"),
                     format_signature=fmt_sig,
                 )
-        except FetchiumError as exc:
+        except MediaSaveoError as exc:
             await _safe_edit_callback_message(status_msg, build_error_card(exc.user_message))
         except Exception:
             await _safe_edit_callback_message(
@@ -283,7 +283,7 @@ async def _dispatch_callback_payload(
                 item_index=payload.item_index,
                 format_signature=payload.format_signature,
             )
-        except FetchiumError as exc:
+        except MediaSaveoError as exc:
             await _safe_edit_callback_message(message, build_error_card(exc.user_message))
         except Exception:
             await _safe_edit_callback_message(

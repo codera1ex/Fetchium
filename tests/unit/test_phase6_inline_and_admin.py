@@ -63,7 +63,7 @@ async def test_inline_query_serves_cached_video_and_fallback_article() -> None:
         iq_hit,
         media_cache=cache,
         compat_registry=registry,
-        bot_username="fetchium_bot",
+        bot_username="mediasaveo_bot",
     )
     results_hit = iq_hit.answer.call_args.kwargs["results"]
     assert isinstance(results_hit[0], InlineQueryResultCachedVideo)
@@ -77,7 +77,7 @@ async def test_inline_query_serves_cached_video_and_fallback_article() -> None:
         iq_miss,
         media_cache=cache,
         compat_registry=registry,
-        bot_username="fetchium_bot",
+        bot_username="mediasaveo_bot",
     )
     results_miss = iq_miss.answer.call_args.kwargs["results"]
     assert isinstance(results_miss[0], InlineQueryResultArticle)

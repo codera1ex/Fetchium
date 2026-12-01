@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from core.contracts.media import DiscoveryCountKind
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.security.ssrf import ValidatedTarget
 
@@ -12,7 +12,7 @@ from core.security.ssrf import ValidatedTarget
 @pytest.mark.asyncio
 async def test_direct_media_blocks_ssrf_destination() -> None:
     adapter = DirectMediaAdapter()
-    with pytest.raises(FetchiumError) as exc_info:
+    with pytest.raises(MediaSaveoError) as exc_info:
         await adapter.discover("http://127.0.0.1/secret.mp4")
     assert exc_info.value.code == ErrorCode.UNSAFE_DESTINATION
 
@@ -42,7 +42,7 @@ async def test_direct_media_rejects_oversized_content_length(
     )
     async with httpx.AsyncClient(transport=transport) as client:
         adapter = DirectMediaAdapter(http_client=client)
-        with pytest.raises(FetchiumError) as exc_info:
+        with pytest.raises(MediaSaveoError) as exc_info:
             await adapter.discover("https://cdn.example.com/huge.mp4")
     assert exc_info.value.code == ErrorCode.FILE_TOO_LARGE
 

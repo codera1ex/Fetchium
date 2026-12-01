@@ -28,7 +28,7 @@ from bot.ui.messages import (
 from bot.ui.progress import ProgressStage, format_progress_text
 from core.config import Settings
 from core.contracts.media import DiscoveryCountKind
-from core.errors.taxonomy import ErrorCode, FetchiumError, get_user_safe_message
+from core.errors.taxonomy import ErrorCode, MediaSaveoError, get_user_safe_message
 from core.logging import bind_request_context, clear_request_context, generate_request_id
 from core.providers.format_normalizer import select_group_auto_format
 from core.queue.job_queue import DEFAULT_STALE_MAX_AGE_SECONDS, is_request_stale
@@ -203,7 +203,7 @@ async def _process_url_intake_impl(
                 prefer_audio=prefer_audio,
             )
             job_id = await job_id_res if inspect.isawaitable(job_id_res) else str(job_id_res)
-        except FetchiumError as exc:
+        except MediaSaveoError as exc:
             await _safe_edit_status(status_msg, build_error_card(exc.user_message))
             return
         except Exception:
@@ -263,7 +263,7 @@ async def _process_url_intake_impl(
             url=url,
             prefer_audio=prefer_audio,
         )
-    except FetchiumError as exc:
+    except MediaSaveoError as exc:
         await _safe_edit_status(status_msg, build_error_card(exc.user_message))
         return
     except Exception:
@@ -306,7 +306,7 @@ async def _process_url_intake_impl(
                 item_index=item.item_index,
                 format_signature=format_sig,
             )
-        except FetchiumError as exc:
+        except MediaSaveoError as exc:
             await _safe_edit_status(status_msg, build_error_card(exc.user_message))
         except Exception:
             await _safe_edit_status(
@@ -347,7 +347,7 @@ async def _process_url_intake_impl(
                         item_index=item.item_index,
                         format_signature=audio_fmt.format_signature,
                     )
-                except FetchiumError as exc:
+                except MediaSaveoError as exc:
                     await _safe_edit_status(status_msg, build_error_card(exc.user_message))
                 return
 

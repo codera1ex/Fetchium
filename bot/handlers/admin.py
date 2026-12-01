@@ -68,7 +68,7 @@ async def _render_stats_card(
     )
     reg_count = len(compat_registry.entries) if compat_registry is not None else 0
     lines = [
-        f"📊 <b>Fetchium Control Center</b> · <code>{state_label}</code>",
+        f"📊 <b>Media Saveo Control Center</b> · <code>{state_label}</code>",
         f"👥 Users: <b>{stats.get('total_users', 0)}</b> · Registry: <b>{reg_count}</b>",
         f"🧾 Jobs (24h): <b>{stats['total_jobs_24h']}</b> · "
         f"Done: <b>{stats.get('completed_jobs_24h', 0)}</b> · "

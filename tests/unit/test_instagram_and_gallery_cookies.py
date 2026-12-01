@@ -10,7 +10,7 @@ import yt_dlp  # type: ignore[import-untyped]
 
 from core.config import Settings
 from core.contracts.media import DiscoveryCountKind, OutputKind
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
 from core.providers.webpage_fallback import (
@@ -211,6 +211,6 @@ async def test_instagram_p_fallback_after_ytdlp_no_video_formats_and_gallery_fai
         assert any(u.endswith("/embed/") for u in requested_urls)
 
     # Confirm invalid ytdlp error maps cleanly to FORMAT_UNAVAILABLE
-    with pytest.raises(FetchiumError) as ytdlp_exc:
+    with pytest.raises(MediaSaveoError) as ytdlp_exc:
         await ytdlp.discover("https://www.instagram.com/p/DR5xYz123/")
     assert ytdlp_exc.value.code == ErrorCode.FORMAT_UNAVAILABLE

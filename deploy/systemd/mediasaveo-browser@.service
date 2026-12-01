@@ -1,16 +1,16 @@
 [Unit]
-Description=Fetchium Browser Discovery Worker #%i (Playwright)
+Description=Media Saveo Browser Discovery Worker #%i (Playwright)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=RAGHU
-Group=RAGHU
-WorkingDirectory=/opt/fetchium
-EnvironmentFile=/opt/fetchium/.env
+User=codera1ex
+Group=codera1ex
+WorkingDirectory=/home/codera1ex/MediaSaveo
+EnvironmentFile=/home/codera1ex/MediaSaveo/.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/fetchium/.venv/bin/python -m workers.browser_worker
+ExecStart=/home/codera1ex/MediaSaveo/.venv/bin/python -m workers.browser_worker
 Restart=always
 RestartSec=5
 TimeoutStopSec=30

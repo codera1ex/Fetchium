@@ -1,0 +1,23 @@
+[Unit]
+Description=Media Saveo Temp Workspace & Auto-Delete Cleanup Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=codera1ex
+Group=codera1ex
+WorkingDirectory=/home/codera1ex/MediaSaveo
+EnvironmentFile=/home/codera1ex/MediaSaveo/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/codera1ex/MediaSaveo/.venv/bin/python -m workers.cleanup_worker
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/mediasaveo/jobs /dev/shm
+
+[Install]
+WantedBy=multi-user.target

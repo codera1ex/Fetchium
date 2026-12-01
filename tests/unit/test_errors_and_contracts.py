@@ -9,7 +9,7 @@ from core.contracts.media import (
     DiscoveryResult,
     MediaItem,
 )
-from core.errors.taxonomy import ErrorCode, FetchiumError, get_user_safe_message
+from core.errors.taxonomy import ErrorCode, MediaSaveoError, get_user_safe_message
 
 
 def test_every_error_code_has_user_safe_message() -> None:
@@ -19,8 +19,8 @@ def test_every_error_code_has_user_safe_message() -> None:
         assert len(msg) > 10
 
 
-def test_fetchium_error_carries_code_and_safe_message() -> None:
-    err = FetchiumError(ErrorCode.ACCESS_RESTRICTED, "yt-dlp: Private video")
+def test_mediasaveo_error_carries_code_and_safe_message() -> None:
+    err = MediaSaveoError(ErrorCode.ACCESS_RESTRICTED, "yt-dlp: Private video")
     assert err.code == ErrorCode.ACCESS_RESTRICTED
     assert "DRM" in err.user_message
     assert "yt-dlp" not in err.user_message

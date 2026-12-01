@@ -15,7 +15,7 @@ from core.contracts.media import (
     OutputKind,
     ProcessingRequest,
 )
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.base import BaseProviderAdapter, ProgressCallback
 from core.providers.browser_ssrf import handle_ssrf_route
 from core.security.ssrf import SSRFError, validate_url
@@ -102,9 +102,9 @@ class BrowserDiscoveryAdapter(BaseProviderAdapter):
                 if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
                 else ErrorCode.UNSAFE_DESTINATION
             )
-            raise FetchiumError(code, str(exc)) from exc
+            raise MediaSaveoError(code, str(exc)) from exc
         except ValueError as exc:
-            raise FetchiumError(ErrorCode.INVALID_URL, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
 
         pw: Any = None
         browser: Any = None
@@ -184,11 +184,11 @@ class BrowserDiscoveryAdapter(BaseProviderAdapter):
             dom = await asyncio.wait_for(_render_and_extract(), timeout=self._timeout_seconds)
 
         except TimeoutError as exc:
-            raise FetchiumError(ErrorCode.JOB_TIMEOUT, "Browser discovery timed out.") from exc
-        except FetchiumError:
+            raise MediaSaveoError(ErrorCode.JOB_TIMEOUT, "Browser discovery timed out.") from exc
+        except MediaSaveoError:
             raise
         except Exception as exc:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.SOURCE_UNAVAILABLE,
                 f"Browser discovery failed: {exc}",
             ) from exc
@@ -208,7 +208,7 @@ class BrowserDiscoveryAdapter(BaseProviderAdapter):
 
         body_text = str(dom.get("bodyText") or "")
         if _detect_drm_or_login(drm_signals, body_text):
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.ACCESS_RESTRICTED,
                 "Detected DRM protection or private login wall on webpage.",
             )
@@ -314,7 +314,7 @@ class BrowserDiscoveryAdapter(BaseProviderAdapter):
     ) -> Path:
         """Browser adapter is discovery-only; actual download is handled by yt-dlp/direct."""
         _ = (request, workspace_dir, progress_cb)
-        raise FetchiumError(
+        raise MediaSaveoError(
             ErrorCode.SOURCE_UNSUPPORTED,
             "BrowserDiscoveryAdapter handles discovery only; download via yt-dlp or direct_media.",
         )

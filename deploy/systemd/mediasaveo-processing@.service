@@ -1,0 +1,24 @@
+[Unit]
+Description=Media Saveo Media Processing Worker #%i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=codera1ex
+Group=codera1ex
+WorkingDirectory=/home/codera1ex/MediaSaveo
+EnvironmentFile=/home/codera1ex/MediaSaveo/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/codera1ex/MediaSaveo/.venv/bin/python -m workers.processing_worker
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/mediasaveo/jobs /dev/shm
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

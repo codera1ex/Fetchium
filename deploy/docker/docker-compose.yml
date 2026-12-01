@@ -1,25 +1,25 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: fetchium-postgres
+    container_name: mediasaveo-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-fetchium}
-      POSTGRES_USER: ${POSTGRES_USER:-fetchium}
+      POSTGRES_DB: ${POSTGRES_DB:-mediasaveo}
+      POSTGRES_USER: ${POSTGRES_USER:-mediasaveo}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_strong_password}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fetchium} -d ${POSTGRES_DB:-fetchium}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mediasaveo} -d ${POSTGRES_DB:-mediasaveo}"]
       interval: 5s
       timeout: 5s
       retries: 5
 
   redis:
     image: redis:7-alpine
-    container_name: fetchium-redis
+    container_name: mediasaveo-redis
     restart: unless-stopped
     command: >
       redis-server
@@ -39,7 +39,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.bot
-    container_name: fetchium-bot
+    container_name: mediasaveo-bot
     restart: unless-stopped
     env_file:
       - ../../.env
@@ -58,7 +58,7 @@ services:
     env_file:
       - ../../.env
     volumes:
-      - job_temp:/var/lib/fetchium/jobs
+      - job_temp:/var/lib/mediasaveo/jobs
     depends_on:
       postgres:
         condition: service_healthy
@@ -69,13 +69,13 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.bot
-    container_name: fetchium-worker-cleanup
+    container_name: mediasaveo-worker-cleanup
     restart: unless-stopped
     command: ["python", "-m", "workers.cleanup_worker"]
     env_file:
       - ../../.env
     volumes:
-      - job_temp:/var/lib/fetchium/jobs
+      - job_temp:/var/lib/mediasaveo/jobs
     depends_on:
       postgres:
         condition: service_healthy
@@ -84,7 +84,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.browser
-    container_name: fetchium-worker-browser
+    container_name: mediasaveo-worker-browser
     restart: unless-stopped
     env_file:
       - ../../.env

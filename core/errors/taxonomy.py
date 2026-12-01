@@ -1,4 +1,4 @@
-"""Stable error codes and user-safe message mapping for Fetchium."""
+"""Stable error codes and user-safe message mapping for Media Saveo."""
 
 from enum import StrEnum
 
@@ -41,7 +41,7 @@ def get_user_safe_message(code: ErrorCode) -> str:
     return _USER_SAFE_MESSAGES[code]
 
 
-class FetchiumError(Exception):
+class MediaSaveoError(Exception):
     """Domain exception carrying a stable ErrorCode and safe user message."""
 
     def __init__(

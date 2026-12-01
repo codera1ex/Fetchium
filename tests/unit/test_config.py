@@ -36,4 +36,4 @@ def test_settings_defaults_are_safe(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = Settings(_env_file=None)
     assert settings.allow_non_standard_ports is False
     assert settings.max_file_size_bytes == 2_097_152_000
-    assert settings.job_temp_root == Path("/var/lib/fetchium/jobs")
+    assert settings.job_temp_root == Path("/var/lib/mediasaveo/jobs")

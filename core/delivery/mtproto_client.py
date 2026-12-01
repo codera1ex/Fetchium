@@ -10,7 +10,7 @@ from telethon.tl.types import (  # type: ignore[import-untyped]
 )
 
 from core.contracts.media import OutputKind, ProcessedOutput
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 
 MTProtoProgressCallback = Callable[[int, int], Awaitable[None]]
 
@@ -24,7 +24,7 @@ class BotTokenMTProtoUploader:
         api_id: int,
         api_hash: str,
         bot_token: str,
-        session_name: str = "fetchium_mtproto",
+        session_name: str = "mediasaveo_mtproto",
     ) -> None:
         self._api_id = api_id
         self._api_hash = api_hash
@@ -66,7 +66,7 @@ class BotTokenMTProtoUploader:
         assert self._client is not None
 
         if not output.file_path.exists():
-            raise FetchiumError(ErrorCode.PROCESSING_FAILED, "Output file missing for MTProto.")
+            raise MediaSaveoError(ErrorCode.PROCESSING_FAILED, "Output file missing for MTProto.")
 
         attributes: list[Any] = []
         supports_streaming = False

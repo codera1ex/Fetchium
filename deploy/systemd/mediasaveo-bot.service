@@ -1,16 +1,16 @@
 [Unit]
-Description=Fetchium Telegram Bot (Webhook / Polling Ingress)
+Description=Media Saveo Telegram Bot (Webhook / Polling Ingress)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=RAGHU
-Group=RAGHU
-WorkingDirectory=/opt/fetchium
-EnvironmentFile=/opt/fetchium/.env
+User=codera1ex
+Group=codera1ex
+WorkingDirectory=/home/codera1ex/MediaSaveo
+EnvironmentFile=/home/codera1ex/MediaSaveo/.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/fetchium/.venv/bin/python -m bot.main
+ExecStart=/home/codera1ex/MediaSaveo/.venv/bin/python -m bot.main
 Restart=always
 RestartSec=3
 TimeoutStopSec=25

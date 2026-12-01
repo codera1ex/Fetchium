@@ -56,7 +56,7 @@ async def test_force_join_statuses_and_continuous_relock(
     redis = _FakeRedisFJ()
     svc = ForceJoinService(
         channel_id="-1001234567890",
-        channel_url="https://t.me/fetchium_updates",
+        channel_url="https://t.me/mediasaveo_updates",
         redis_client=redis,  # type: ignore[arg-type]
     )
     bot = MagicMock()
@@ -70,8 +70,8 @@ async def test_force_join_statuses_and_continuous_relock(
 async def test_force_join_middleware_blocks_message_callback_inline_and_relocks_on_leave() -> None:
     redis = _FakeRedisFJ()
     svc = ForceJoinService(
-        channel_id="@fetchium_updates",
-        channel_url="https://t.me/fetchium_updates",
+        channel_id="@mediasaveo_updates",
+        channel_url="https://t.me/mediasaveo_updates",
         redis_client=redis,  # type: ignore[arg-type]
     )
     mw = ForceJoinMiddleware()
@@ -144,7 +144,7 @@ async def test_force_join_verify_button_invalidates_cache_and_unlocks() -> None:
 
     await handle_force_join_verify(cb, force_join_service=svc)
     bot.get_chat_member.assert_awaited_once()
-    assert "Fetchium Media Bot" in msg.edit_text.call_args.kwargs["text"]
+    assert "Media Saveo Bot" in msg.edit_text.call_args.kwargs["text"]
     assert "Verified" in cb.answer.call_args.args[0]
 
 
@@ -157,15 +157,15 @@ async def test_force_join_disabled_when_not_configured() -> None:
 
 
 def test_premium_cards_and_force_join_keyboard() -> None:
-    card = build_channel_locked_card("https://t.me/fetchium")
+    card = build_channel_locked_card("https://t.me/mediasaveo")
     assert "Channel Membership Required" in card
     assert "<blockquote>" in card
 
     welcome = build_start_message("A<B>")
     assert "A&lt;B&gt;" in welcome
 
-    kb = build_force_join_keyboard("https://t.me/fetchium")
-    assert kb.inline_keyboard[0][0].url == "https://t.me/fetchium"
+    kb = build_force_join_keyboard("https://t.me/mediasaveo")
+    assert kb.inline_keyboard[0][0].url == "https://t.me/mediasaveo"
     assert kb.inline_keyboard[1][0].callback_data == "fj:verify"
 
 
@@ -201,7 +201,7 @@ async def test_force_join_prompts_handle_retry_after_bounded_and_cooldown(
 
     svc = ForceJoinService(
         channel_id="-100123",
-        channel_url="https://t.me/fetchium",
+        channel_url="https://t.me/mediasaveo",
         redis_client=None,
     )
     mw = ForceJoinMiddleware()
@@ -294,20 +294,21 @@ async def test_admin_start_alert_handles_retry_after_with_cooldown() -> None:
     )
     msg = MagicMock(spec=Message)
     msg.from_user = SimpleNamespace(id=501, first_name="Nia", username="nia_u")
-    msg.chat = SimpleNamespace(id=501)
+    msg.chat = SimpleNamespace(id=501, type="private")
     msg.bot = bot
     msg.answer = AsyncMock()
+    msg.answer_photo = AsyncMock()
 
     # First /start triggers RetryAfter on admin alert, still delivers welcome card immediately
     await handle_start(msg, settings=settings, user_repo=None)
     assert bot.send_message.await_count == 1
-    assert msg.answer.await_count == 1
+    assert msg.answer_photo.await_count == 1
     assert is_in_flood_cooldown("admin_alert", 9001) is True
 
     # Second /start skips admin alert during active cooldown, welcome card still sent
     await handle_start(msg, settings=settings, user_repo=None)
     assert bot.send_message.await_count == 1
-    assert msg.answer.await_count == 2
+    assert msg.answer_photo.await_count == 2
     clear_flood_cooldowns()
 
 
@@ -315,7 +316,7 @@ async def test_admin_start_alert_handles_retry_after_with_cooldown() -> None:
 async def test_group_bypasses_force_join_and_auto_targets_720p_without_quality_prompt() -> None:
     svc = ForceJoinService(
         channel_id="-100123",
-        channel_url="https://t.me/fetchium",
+        channel_url="https://t.me/mediasaveo",
         redis_client=None,
     )
     mw = ForceJoinMiddleware()
@@ -399,7 +400,7 @@ async def test_group_bypasses_force_join_and_auto_targets_720p_without_quality_p
 async def test_private_dm_strictly_enforces_force_join_and_shows_quality_prompt() -> None:
     svc = ForceJoinService(
         channel_id="-100123",
-        channel_url="https://t.me/fetchium",
+        channel_url="https://t.me/mediasaveo",
         redis_client=None,
     )
     mw = ForceJoinMiddleware()

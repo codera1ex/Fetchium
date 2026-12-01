@@ -25,7 +25,7 @@ AdminIdList = Annotated[list[int], NoDecode, BeforeValidator(_parse_int_list)]
 
 
 class Settings(BaseSettings):
-    """Typed, validated runtime configuration for Fetchium."""
+    """Typed, validated runtime configuration for Media Saveo."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -45,7 +45,7 @@ class Settings(BaseSettings):
 
     telegram_api_id: int | None = None
     telegram_api_hash: SecretStr | None = None
-    mtproto_session_name: str = "fetchium_mtproto"
+    mtproto_session_name: str = "mediasaveo_mtproto"
     mtproto_dump_chat_id: int | None = None
 
     # Admin Control Center
@@ -60,7 +60,7 @@ class Settings(BaseSettings):
     sticker_success_id: str | None = None
 
     # PostgreSQL & Redis
-    database_url: str = "postgresql+asyncpg://fetchium:change_me@localhost:5432/fetchium"
+    database_url: str = "postgresql+asyncpg://mediasaveo:change_me@localhost:5432/mediasaveo"
     db_pool_size: int = Field(default=5, ge=1, le=200)
     db_max_overflow: int = Field(default=10, ge=0, le=200)
     db_pool_recycle_seconds: int = Field(default=300, ge=30, le=3600)
@@ -74,7 +74,7 @@ class Settings(BaseSettings):
     redis_health_check_interval_seconds: int = Field(default=30, ge=5, le=300)
 
     # Worker Isolation, Limits & Storage
-    job_temp_root: Path = Path("/var/lib/fetchium/jobs")
+    job_temp_root: Path = Path("/var/lib/mediasaveo/jobs")
     enable_tmpfs_workspace: bool = True
     job_temp_ttl_seconds: int = Field(default=3600, ge=60)
     discovery_cache_ttl_seconds: int = Field(default=900, ge=30, le=86_400)

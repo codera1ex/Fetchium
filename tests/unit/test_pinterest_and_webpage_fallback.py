@@ -13,7 +13,7 @@ import yt_dlp  # type: ignore[import-untyped]
 
 from core.contracts.media import DiscoveryCountKind, MediaFormat, OutputKind, ProcessingRequest
 from core.delivery.router import DeliveryResult
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.processing.ffmpeg_processor import FFmpegProcessor
 from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.gallery_adapter import GalleryDlAdapter
@@ -117,7 +117,7 @@ async def test_pin_it_expansion_headers_and_pinterest_403_html_fallback(
         "core.providers.ytdlp_adapter.discover_webpage_fallback",
         fake_pin_403_none,
     )
-    with pytest.raises(FetchiumError) as exc_info:
+    with pytest.raises(MediaSaveoError) as exc_info:
         await adapter.discover("https://www.pinterest.com/pin/private999/")
     assert exc_info.value.code == ErrorCode.ACCESS_RESTRICTED
 
@@ -160,12 +160,12 @@ async def test_registry_share_google_redirect_and_og_image_fallback(
     class _UnsupportedYtDlp(YtDlpAdapter):
         async def discover(self, url: str, *, max_items: int = 25) -> Any:
             _ = (url, max_items)
-            raise FetchiumError(ErrorCode.SOURCE_UNSUPPORTED, "Unsupported URL")
+            raise MediaSaveoError(ErrorCode.SOURCE_UNSUPPORTED, "Unsupported URL")
 
     class _UnsupportedGallery(GalleryDlAdapter):
         async def discover(self, url: str, *, max_items: int = 20) -> Any:
             _ = (url, max_items)
-            raise FetchiumError(ErrorCode.SOURCE_UNSUPPORTED, "Unsupported URL")
+            raise MediaSaveoError(ErrorCode.SOURCE_UNSUPPORTED, "Unsupported URL")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         direct = DirectMediaAdapter(http_client=client)

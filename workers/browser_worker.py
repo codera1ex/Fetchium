@@ -8,7 +8,7 @@ from uuid import UUID
 
 from core.config import get_settings
 from core.contracts.media import DiscoveryCountKind, DiscoveryResult
-from core.errors.taxonomy import FetchiumError
+from core.errors.taxonomy import MediaSaveoError
 from core.logging import (
     bind_request_context,
     clear_request_context,
@@ -96,7 +96,7 @@ async def process_browser_discovery_task(
                 total_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
             )
             return result
-        except FetchiumError:
+        except MediaSaveoError:
             await _purge_browser_records(job_repo=job_repo, queue=queue, job_id=task.job_id)
             return None
         except Exception:

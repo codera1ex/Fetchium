@@ -87,7 +87,7 @@ async def test_asyncpg_connect_retry_recovers_from_transient_timeout(
     monkeypatch.setattr("database.session.create_async_engine", spy_create_async_engine)
 
     engine = create_engine(
-        "postgresql+asyncpg://user:pass@ep-demo.neon.tech:5432/fetchium",
+        "postgresql+asyncpg://user:pass@ep-demo.neon.tech:5432/mediasaveo",
         connect_timeout_seconds=20,
         connect_retry_attempts=3,
         connect_retry_base_delay_seconds=0.0,

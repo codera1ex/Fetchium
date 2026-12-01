@@ -19,7 +19,7 @@ from bot.ui.progress import ProgressStage, ThrottledProgressUpdater
 from core.config import Settings
 from core.contracts.media import MediaFormat, OutputKind
 from core.delivery.router import HybridDeliveryRouter, StaleFileIdError
-from core.errors.taxonomy import FetchiumError
+from core.errors.taxonomy import MediaSaveoError
 from core.queue.job_queue import (
     BROWSER_DISCOVERY_QUEUE_KEY,
     DISCOVERY_QUEUE_KEY,
@@ -107,7 +107,7 @@ class _InMemoryRedis:
 
 def test_database_engine_configures_neon_pool_and_timeouts() -> None:
     engine = create_engine(
-        "postgresql+asyncpg://user:pass@ep-demo.neon.tech:5432/fetchium",
+        "postgresql+asyncpg://user:pass@ep-demo.neon.tech:5432/mediasaveo",
         pool_size=12,
         max_overflow=24,
         pool_recycle=240,
@@ -230,7 +230,7 @@ async def test_orchestrator_enforces_queue_backpressure_and_rate_limit(
         rate_limit_requests=10,
         rate_limit_window_seconds=60,
     )
-    with pytest.raises(FetchiumError) as overloaded_exc:
+    with pytest.raises(MediaSaveoError) as overloaded_exc:
         await svc.start_discovery(user_id=10, chat_id=10, url="https://example.com/v")
     assert "server busy" in overloaded_exc.value.user_message.lower()
 
@@ -247,7 +247,7 @@ async def test_orchestrator_enforces_queue_backpressure_and_rate_limit(
         rate_limit_window_seconds=60,
     )
     await queue_rl.check_user_rate_limit(user_id=11, max_requests=1, window_seconds=60)
-    with pytest.raises(FetchiumError) as rl_exc:
+    with pytest.raises(MediaSaveoError) as rl_exc:
         await svc_rl.start_discovery(user_id=11, chat_id=11, url="https://example.com/v2")
     assert "too many requests" in rl_exc.value.user_message.lower()
 

@@ -17,7 +17,7 @@ from aiogram.types import (
 
 from core.contracts.media import OutputKind, ProcessedOutput
 from core.delivery.router import StaleFileIdError
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 
 _TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024  # 10 MB Bot API photo cap
 _TELEGRAM_MEDIA_GROUP_MAX = 10  # Max 10 items per send_media_group call
@@ -49,7 +49,7 @@ class AiogramDeliveryTransport:
         except TelegramRetryAfter as exc:
             wait_seconds = max(0.0, float(exc.retry_after))
             if wait_seconds > 30.0:
-                raise FetchiumError(
+                raise MediaSaveoError(
                     ErrorCode.SOURCE_UNAVAILABLE,
                     f"Telegram RetryAfter {wait_seconds}s exceeded delivery budget.",
                     user_message=(
@@ -140,7 +140,7 @@ class AiogramDeliveryTransport:
         if output.file_size_bytes <= 0 or any(
             not p.exists() or p.stat().st_size == 0 for p in paths_to_validate
         ):
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.PROCESSING_FAILED,
                 "Processed media output file is missing or empty before Telegram send.",
             )

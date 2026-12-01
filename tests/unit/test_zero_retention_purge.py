@@ -27,7 +27,7 @@ from core.contracts.media import (
     ProcessedOutput,
 )
 from core.delivery.router import HybridDeliveryRouter
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.queue.job_queue import DiscoveryTask, ProcessingTask, RedisJobQueue
 from database.models import Job, MediaCache, User
 from database.models import MediaItem as MediaItemRow
@@ -481,7 +481,7 @@ async def test_failures_cancellations_and_orphan_sweep_purge_everything_except_u
     # 1. Orchestrator discovery failure purges created job
     failing_adapter = MagicMock()
     failing_adapter.discover = AsyncMock(
-        side_effect=FetchiumError(ErrorCode.SOURCE_UNAVAILABLE, "boom")
+        side_effect=MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, "boom")
     )
     failing_registry = MagicMock()
     failing_registry.resolve.return_value = failing_adapter
@@ -491,7 +491,7 @@ async def test_failures_cancellations_and_orphan_sweep_purge_everything_except_u
         queue=queue,
         registry=failing_registry,
     )
-    with pytest.raises(FetchiumError):
+    with pytest.raises(MediaSaveoError):
         await orch.start_discovery(user_id=7, chat_id=7, url="https://example.com/bad")
     assert not db.jobs
     assert not db.media_items
@@ -526,7 +526,7 @@ async def test_failures_cancellations_and_orphan_sweep_purge_everything_except_u
     )
     browser_adapter = MagicMock()
     browser_adapter.discover = AsyncMock(
-        side_effect=FetchiumError(ErrorCode.ACCESS_RESTRICTED, "private")
+        side_effect=MediaSaveoError(ErrorCode.ACCESS_RESTRICTED, "private")
     )
     res_b = await process_browser_discovery_task(
         DiscoveryTask(job_id=str(b_jid), user_id=7, chat_id=7, url="https://example.com/b"),
@@ -557,7 +557,7 @@ async def test_failures_cancellations_and_orphan_sweep_purge_everything_except_u
     failing_dl = MagicMock()
     failing_dl.provider_id = "ytdlp"
     failing_dl.download = AsyncMock(
-        side_effect=FetchiumError(ErrorCode.PROCESSING_FAILED, "network")
+        side_effect=MediaSaveoError(ErrorCode.PROCESSING_FAILED, "network")
     )
     dl_reg = MagicMock()
     dl_reg.get_by_id.return_value = failing_dl

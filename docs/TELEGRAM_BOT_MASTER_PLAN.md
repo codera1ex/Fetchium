@@ -52,7 +52,7 @@ flowchart TD
    - `workers/`: Independent async worker processes consuming Redis queues with strict CPU/RAM/disk/time isolation.
 2. **Fail-Closed Security:** Every URL, redirect hop, DNS resolution, and Playwright sub-request passes through a centralized SSRF validator before any socket opens.
 3. **Cache-First, Fast-Path Delivery:** Repeat requests for identical `(normalized_url, format_signature)` resolve in `< 1s` via Telegram `file_id` caching without touching disk or upstream servers.
-4. **Deterministic Cleanup:** Every job gets an isolated directory `/var/lib/fetchium/jobs/<job_id>` cleaned up in `finally` blocks, backed by a periodic orphan reaper.
+4. **Deterministic Cleanup:** Every job gets an isolated directory `/var/lib/mediasaveo/jobs/<job_id>` cleaned up in `finally` blocks, backed by a periodic orphan reaper.
 5. **Test-Backed Scale:** Supporting 1,000+ websites relies on a declarative, capability-tagged **Provider Compatibility Registry** rather than brittle `if/elif` domain hacks in handlers.
 
 ---
@@ -133,7 +133,7 @@ Telegram's standard Bot API restricts `sendVideo` / `sendDocument` uploads to **
 ## 3. Clean Repository Folder Structure
 
 ```text
-fetchium/
+mediasaveo/
 ├── pyproject.toml                  # Python 3.12+, dependencies, ruff, mypy, pytest config
 ├── alembic.ini                     # Alembic migration configuration
 ├── .env.example                    # Complete documented environment template
@@ -278,7 +278,7 @@ fetchium/
 |---|---|---|
 | `JOB-01` | Execute discovery, processing, and large uploads asynchronously via Redis queues—never blocking the `aiogram` event loop. | P0 |
 | `JOB-02` | Enforce per-user concurrent job limits (e.g., max 2 active jobs) and sliding-window request rate limits. | P0 |
-| `JOB-03` | Isolate every job in `/var/lib/fetchium/jobs/<job_id>` with strict disk-size caps (2.2 GB max scratch) and wall-clock timeouts. | P0 |
+| `JOB-03` | Isolate every job in `/var/lib/mediasaveo/jobs/<job_id>` with strict disk-size caps (2.2 GB max scratch) and wall-clock timeouts. | P0 |
 | `JOB-04` | Guarantee temp directory deletion in `finally` blocks plus a 15-minute background orphan reaper. | P0 |
 | `JOB-05` | Route files `<= 50 MB` via standard Bot API and `50 MB – 2 GB` via MTProto uploader seamlessly. | P0 |
 
@@ -495,9 +495,9 @@ Beyond baseline extraction, the following **8 high-impact `SMART-*` functions** 
 - **Subprocess Safety:** `yt-dlp` and `FFmpeg` are invoked via `asyncio.create_subprocess_exec` (never `shell=True`), with `--no-exec`, `--no-config`, and hard `asyncio.wait_for` timeouts (e.g., 15 min max download, 10 min max remux).
 
 ### 7.4 Auto-Cleanup Guarantee
-- Every job creates `/var/lib/fetchium/jobs/<job_id>/`.
+- Every job creates `/var/lib/mediasaveo/jobs/<job_id>/`.
 - `try ... finally: shutil.rmtree(job_dir, ignore_errors=True)` guarantees immediate cleanup on success, error, or cancellation.
-- `cleanup_scheduler.py` runs every 15 minutes and deletes any directory in `/var/lib/fetchium/jobs/` older than `JOB_TEMP_TTL_SECONDS` (default: 3600s) whose `job_id` is not actively `PROCESSING`/`UPLOADING` in PostgreSQL.
+- `cleanup_scheduler.py` runs every 15 minutes and deletes any directory in `/var/lib/mediasaveo/jobs/` older than `JOB_TEMP_TTL_SECONDS` (default: 3600s) whose `job_id` is not actively `PROCESSING`/`UPLOADING` in PostgreSQL.
 
 ---
 
@@ -585,7 +585,7 @@ WEBHOOK_SECRET=                           # Random 32+ char secret
 # Required for 50 MB - 2 GB MTProto Direct Delivery (https://my.telegram.org)
 TELEGRAM_API_ID=12345678
 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
-MTPROTO_SESSION_NAME=fetchium_mtproto
+MTPROTO_SESSION_NAME=mediasaveo_mtproto
 MTPROTO_DUMP_CHAT_ID=                     # Optional private channel ID (-100...) for file_id bridging
 
 # === ADMIN CONTROL CENTER ===
@@ -595,10 +595,10 @@ ADMIN_ALERT_CHAT_ID=123456789             # Target chat for circuit-breaker & he
 # === DATABASE & REDIS ===
 POSTGRES_HOST=postgres
 POSTGRES_PORT=5432
-POSTGRES_DB=fetchium
-POSTGRES_USER=fetchium
+POSTGRES_DB=mediasaveo
+POSTGRES_USER=mediasaveo
 POSTGRES_PASSWORD=change_me_strong_password
-DATABASE_URL=postgresql+asyncpg://fetchium:change_me_strong_password@postgres:5432/fetchium
+DATABASE_URL=postgresql+asyncpg://mediasaveo:change_me_strong_password@postgres:5432/mediasaveo
 
 REDIS_HOST=redis
 REDIS_PORT=6379
@@ -606,7 +606,7 @@ REDIS_PASSWORD=change_me_redis_password
 REDIS_URL=redis://:change_me_redis_password@redis:6379/0
 
 # === WORKER ISOLATION, LIMITS & STORAGE ===
-JOB_TEMP_ROOT=/var/lib/fetchium/jobs
+JOB_TEMP_ROOT=/var/lib/mediasaveo/jobs
 JOB_TEMP_TTL_SECONDS=3600
 MAX_FILE_SIZE_BYTES=2097152000            # 2000 MB (2 GB Telegram MTProto limit)
 BOT_API_MAX_BYTES=51380224                # 49 MB safe threshold for standard Bot API

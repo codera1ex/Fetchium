@@ -18,7 +18,7 @@ from core.contracts.media import (
     MediaItem,
     OutputKind,
 )
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.security.ssrf import (
     SSRFError,
     ValidatedTarget,
@@ -448,9 +448,9 @@ async def resolve_redirects_safely(
             if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
             else ErrorCode.UNSAFE_DESTINATION
         )
-        raise FetchiumError(code, str(exc)) from exc
+        raise MediaSaveoError(code, str(exc)) from exc
     except ValueError as exc:
-        raise FetchiumError(ErrorCode.INVALID_URL, str(exc)) from exc
+        raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
 
     async def _walk(client: httpx.AsyncClient) -> ResolvedWebResource:
         nonlocal target
@@ -489,7 +489,7 @@ async def resolve_redirects_safely(
                                 allow_non_standard_ports=allow_non_standard_ports,
                             )
                         except SSRFError as exc:
-                            raise FetchiumError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
+                            raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
                         current_url = target.url
                         redirected = True
                         break
@@ -522,15 +522,15 @@ async def resolve_redirects_safely(
             if redirected:
                 continue
 
-        raise FetchiumError(ErrorCode.UNSAFE_DESTINATION, "Exceeded maximum redirect hops.")
+        raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, "Exceeded maximum redirect hops.")
 
     try:
         client = http_client if http_client is not None else get_shared_http_client()
         return await _walk(client)
-    except FetchiumError:
+    except MediaSaveoError:
         raise
     except httpx.HTTPError as exc:
-        raise FetchiumError(ErrorCode.SOURCE_UNAVAILABLE, str(exc)) from exc
+        raise MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, str(exc)) from exc
 
 
 async def expand_short_url_with_cache(
@@ -569,7 +569,7 @@ async def expand_short_url_with_cache(
             read_html=False,
         )
         final_url = resolved.final_url
-    except FetchiumError as exc:
+    except MediaSaveoError as exc:
         if exc.code in {ErrorCode.INVALID_URL, ErrorCode.UNSAFE_DESTINATION}:
             raise
         return url, False
@@ -730,8 +730,8 @@ async def _discover_instagram_embeds(
     max_redirect_hops: int,
     allow_non_standard_ports: bool,
     http_client: httpx.AsyncClient | None,
-) -> tuple[DiscoveryResult | None, FetchiumError | None]:
-    last_restricted: FetchiumError | None = None
+) -> tuple[DiscoveryResult | None, MediaSaveoError | None]:
+    last_restricted: MediaSaveoError | None = None
     for embed_url in build_instagram_embed_urls(source_url):
         try:
             resolved = await resolve_redirects_safely(
@@ -741,14 +741,14 @@ async def _discover_instagram_embeds(
                 http_client=http_client,
                 read_html=True,
             )
-        except FetchiumError as exc:
+        except MediaSaveoError as exc:
             if exc.code == ErrorCode.ACCESS_RESTRICTED:
                 last_restricted = exc
             continue
 
         if resolved.status_code >= 400:
             if resolved.status_code in {401, 403}:
-                last_restricted = FetchiumError(
+                last_restricted = MediaSaveoError(
                     ErrorCode.ACCESS_RESTRICTED,
                     f"Instagram embed returned HTTP {resolved.status_code}.",
                 )
@@ -790,16 +790,16 @@ async def discover_webpage_fallback(
                 if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
                 else ErrorCode.UNSAFE_DESTINATION
             )
-            raise FetchiumError(code, str(exc)) from exc
+            raise MediaSaveoError(code, str(exc)) from exc
         except ValueError as exc:
-            raise FetchiumError(ErrorCode.INVALID_URL, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
         return await _build_google_imgres_discovery(
             url,
             allow_non_standard_ports=allow_non_standard_ports,
         )
 
     instagram_source = is_instagram_url(url)
-    initial_embed_restricted: FetchiumError | None = None
+    initial_embed_restricted: MediaSaveoError | None = None
     if instagram_source and extract_instagram_shortcode(url) is not None:
         try:
             await validate_url(url, allow_non_standard_ports=allow_non_standard_ports)
@@ -809,9 +809,9 @@ async def discover_webpage_fallback(
                 if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
                 else ErrorCode.UNSAFE_DESTINATION
             )
-            raise FetchiumError(code, str(exc)) from exc
+            raise MediaSaveoError(code, str(exc)) from exc
         except ValueError as exc:
-            raise FetchiumError(ErrorCode.INVALID_URL, str(exc)) from exc
+            raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
 
         orig_norm = normalize_url(url)
         embed_res, initial_embed_restricted = await _discover_instagram_embeds(
@@ -826,7 +826,7 @@ async def discover_webpage_fallback(
             return embed_res
 
     resolved: ResolvedWebResource | None = None
-    direct_restricted: FetchiumError | None = None
+    direct_restricted: MediaSaveoError | None = None
     try:
         resolved = await resolve_redirects_safely(
             url,
@@ -835,7 +835,7 @@ async def discover_webpage_fallback(
             http_client=http_client,
             read_html=True,
         )
-    except FetchiumError as exc:
+    except MediaSaveoError as exc:
         if exc.code in {ErrorCode.INVALID_URL, ErrorCode.UNSAFE_DESTINATION}:
             raise
         if not instagram_source:
@@ -854,7 +854,7 @@ async def discover_webpage_fallback(
 
     if resolved is not None and resolved.status_code >= 400:
         if resolved.status_code in {401, 403}:
-            direct_restricted = FetchiumError(
+            direct_restricted = MediaSaveoError(
                 ErrorCode.ACCESS_RESTRICTED,
                 f"Upstream returned HTTP {resolved.status_code}.",
             )

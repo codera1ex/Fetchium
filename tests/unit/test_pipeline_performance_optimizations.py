@@ -20,7 +20,7 @@ from core.contracts.media import (
     ProcessingRequest,
 )
 from core.delivery.router import HybridDeliveryRouter
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.processing.ffmpeg_processor import FFmpegProcessor
 from core.processing.workspace import JobWorkspace, resolve_fast_temp_root
 from core.providers.format_normalizer import normalize_ytdlp_formats
@@ -354,7 +354,7 @@ async def test_ffmpeg_rejects_zero_dimension_and_zero_duration_video_and_logs_ti
             ),
             output_kind=OutputKind.VIDEO_MP4,
         )
-        with pytest.raises(FetchiumError) as exc_info:
+        with pytest.raises(MediaSaveoError) as exc_info:
             await processor.process(req, bad, ws)
         assert exc_info.value.code == ErrorCode.FORMAT_UNAVAILABLE
 

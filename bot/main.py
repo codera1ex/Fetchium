@@ -1,4 +1,4 @@
-"""Application entrypoint for the Fetchium Telegram Bot."""
+"""Application entrypoint for the Media Saveo Telegram Bot."""
 
 import asyncio
 import contextlib
@@ -174,6 +174,7 @@ async def _run_webhook(
     await bot.set_webhook(
         url=settings.webhook_url,
         secret_token=secret,
+        allowed_updates=dp.resolve_used_update_types(),
         drop_pending_updates=False,
     )
 

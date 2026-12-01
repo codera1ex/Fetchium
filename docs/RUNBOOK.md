@@ -1,4 +1,4 @@
-# Fetchium Operator Runbook (`RUNBOOK.md`)
+# Media Saveo Operator Runbook (`RUNBOOK.md`)
 
 ## 1. Prerequisites
 - Python 3.12+ (tested on Python 3.15)

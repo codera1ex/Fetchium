@@ -1,4 +1,4 @@
-# Fetchium — Telegram Universal Media Extractor Bot
+# Media Saveo — Telegram Universal Media Extractor Bot
 
 A production-grade, strictly Telegram-only universal media extractor built with **Python 3.12+**, **`aiogram 3`**, **`yt-dlp`**, **`gallery-dl`**, **`FFmpeg`**, isolated **`Playwright + Chromium`**, **Bot-Token MTProto (`Telethon`)** for up to **2 GB** direct delivery, **PostgreSQL 16**, and **Redis 7**.
 

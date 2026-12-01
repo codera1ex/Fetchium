@@ -1,13 +1,20 @@
-"""/start, /help, menu navigation, and Force-Join verification handlers."""
+"""/start, /help, group welcome, menu navigation, and Force-Join verification handlers."""
 
 import contextlib
 from datetime import UTC, datetime
 from html import escape
+from pathlib import Path
 
-from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, Message
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.filters import IS_MEMBER, IS_NOT_MEMBER, ChatMemberUpdatedFilter, Command, CommandStart
+from aiogram.types import (
+    CallbackQuery,
+    ChatMemberUpdated,
+    FSInputFile,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from bot.keyboards.common import (
     build_help_keyboard,
@@ -23,6 +30,9 @@ from database.repositories.user_repo import UserRepository
 
 router = Router(name="start_help")
 
+_GROUP_CHAT_TYPES = frozenset({"group", "supergroup"})
+_WELCOME_BANNER_PATH = Path(__file__).resolve().parent.parent / "assets" / "welcome_banner.jpg"
+
 _LIMITS_MESSAGE = (
     "⚙️ <b>Service Limits &amp; Delivery</b>\n\n"
     "<blockquote>"
@@ -31,6 +41,11 @@ _LIMITS_MESSAGE = (
     "• <b>Formats:</b> MP4, MP3, M4A, Voice (Opus), Photos &amp; Albums"
     "</blockquote>"
 )
+
+
+def get_welcome_banner_path() -> Path:
+    """Return the path to the bundled Media Saveo welcome banner image."""
+    return _WELCOME_BANNER_PATH
 
 
 def _resolve_admin_alert_target(settings: Settings | None) -> int | None:
@@ -43,16 +58,95 @@ def _resolve_admin_alert_target(settings: Settings | None) -> int | None:
     return None
 
 
+async def _send_welcome_card(
+    *,
+    chat_id: int,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup,
+    message: Message | None = None,
+    bot: Bot | None = None,
+) -> None:
+    """Send the welcome banner image with HTML caption, falling back to text if needed."""
+    banner_path = get_welcome_banner_path()
+    if banner_path.is_file():
+        photo = FSInputFile(banner_path)
+        if message is not None:
+            try:
+                await send_with_flood_guard(
+                    lambda: message.answer_photo(
+                        photo=photo,
+                        caption=caption,
+                        reply_markup=reply_markup,
+                    ),
+                    scope="start_welcome",
+                    chat_id=chat_id,
+                    max_wait_seconds=5.0,
+                    retry_once=True,
+                    suppress_errors=(),
+                )
+                return
+            except TelegramForbiddenError:
+                return
+            except TelegramBadRequest:
+                pass
+        elif bot is not None:
+            try:
+                await send_with_flood_guard(
+                    lambda: bot.send_photo(
+                        chat_id=chat_id,
+                        photo=photo,
+                        caption=caption,
+                        reply_markup=reply_markup,
+                    ),
+                    scope="start_welcome",
+                    chat_id=chat_id,
+                    max_wait_seconds=5.0,
+                    retry_once=True,
+                    suppress_errors=(),
+                )
+                return
+            except TelegramForbiddenError:
+                return
+            except TelegramBadRequest:
+                pass
+
+    if message is not None:
+        await send_with_flood_guard(
+            lambda: message.answer(
+                text=caption,
+                reply_markup=reply_markup,
+            ),
+            scope="start_welcome",
+            chat_id=chat_id,
+            max_wait_seconds=5.0,
+            retry_once=True,
+        )
+    elif bot is not None:
+        await send_with_flood_guard(
+            lambda: bot.send_message(
+                chat_id=chat_id,
+                text=caption,
+                reply_markup=reply_markup,
+            ),
+            scope="start_welcome",
+            chat_id=chat_id,
+            max_wait_seconds=5.0,
+            retry_once=True,
+        )
+
+
 @router.message(CommandStart())
 async def handle_start(
     message: Message,
     settings: Settings | None = None,
     user_repo: UserRepository | None = None,
 ) -> None:
-    """Handle /start command, register user, and send non-sensitive admin start alert."""
+    """Handle /start in DMs or groups, register user, and send banner with caption."""
     user = message.from_user
     first_name = user.first_name if user else None
     username = user.username if user else None
+    chat_type = str(getattr(message.chat, "type", "")).lower()
+    is_group = chat_type in _GROUP_CHAT_TYPES
 
     if user is not None and user_repo is not None:
         with contextlib.suppress(Exception):
@@ -78,17 +172,40 @@ async def handle_start(
             retry_once=False,
         )
 
-    welcome_sticker = settings.sticker_welcome_id if settings else None
-    await send_optional_sticker(message.bot, chat_id=message.chat.id, sticker_id=welcome_sticker)
-    await send_with_flood_guard(
-        lambda: message.answer(
-            text=build_start_message(first_name),
-            reply_markup=build_start_keyboard(),
-        ),
-        scope="start_welcome",
+    if not is_group:
+        welcome_sticker = settings.sticker_welcome_id if settings else None
+        await send_optional_sticker(
+            message.bot, chat_id=message.chat.id, sticker_id=welcome_sticker
+        )
+
+    greeting_name = first_name or getattr(message.chat, "title", None)
+    await _send_welcome_card(
         chat_id=message.chat.id,
-        max_wait_seconds=5.0,
-        retry_once=True,
+        caption=build_start_message(greeting_name),
+        reply_markup=build_start_keyboard(),
+        message=message,
+        bot=message.bot,
+    )
+
+
+@router.my_chat_member(ChatMemberUpdatedFilter(member_status_changed=IS_NOT_MEMBER >> IS_MEMBER))
+async def handle_bot_added_to_group(event: ChatMemberUpdated) -> None:
+    """Send the Media Saveo welcome banner when the bot is added to a group."""
+    chat_type = str(getattr(event.chat, "type", "")).lower()
+    if chat_type not in _GROUP_CHAT_TYPES:
+        return
+    bot = event.bot
+    if bot is None:
+        return
+
+    target_name = getattr(event.chat, "title", None) or (
+        event.from_user.first_name if event.from_user else None
+    )
+    await _send_welcome_card(
+        chat_id=event.chat.id,
+        caption=build_start_message(target_name),
+        reply_markup=build_start_keyboard(),
+        bot=bot,
     )
 
 
@@ -158,5 +275,8 @@ async def handle_menu_callback(callback: CallbackQuery) -> None:
         markup = build_start_keyboard()
 
     with contextlib.suppress(TelegramBadRequest):
-        await callback.message.edit_text(text=text, reply_markup=markup)
+        if getattr(callback.message, "photo", None):
+            await callback.message.edit_caption(caption=text, reply_markup=markup)
+        else:
+            await callback.message.edit_text(text=text, reply_markup=markup)
     await callback.answer()

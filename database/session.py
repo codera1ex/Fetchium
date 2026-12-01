@@ -133,7 +133,7 @@ def create_engine(
             ),
             "server_settings": {
                 "statement_timeout": str(statement_timeout_ms),
-                "application_name": "fetchium",
+                "application_name": "mediasaveo",
             },
             "async_creator_fn": _asyncpg_connect_with_retry,
         }

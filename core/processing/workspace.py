@@ -68,4 +68,4 @@ def resolve_fast_temp_root(
         return configured_root
     if usage.free < min_free_bytes:
         return configured_root
-    return shm / "fetchium" / "jobs"
+    return shm / "mediasaveo" / "jobs"

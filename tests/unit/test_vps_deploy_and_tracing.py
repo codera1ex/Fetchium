@@ -61,8 +61,8 @@ def test_cross_platform_settings_and_optional_blank_values(
     clear_cookies_warning_cache()
     # Missing Windows and Linux VPS paths degrade gracefully without raising
     assert resolve_operator_cookies_path(r"C:\Users\kshit\fetchium\missing_cookies.txt") is None
-    assert resolve_operator_cookies_path("/opt/fetchium/missing_cookies.txt") is None
-    assert resolve_operator_cookies_path("/home/RAGHU/missing_cookies.txt") is None
+    assert resolve_operator_cookies_path("/home/codera1ex/MediaSaveo/missing_cookies.txt") is None
+    assert resolve_operator_cookies_path("/home/codera1ex/missing_cookies.txt") is None
     assert resolve_operator_cookies_path("") is None
 
     valid_cookies = tmp_path / "cookies.txt"
@@ -74,28 +74,33 @@ def test_cross_platform_settings_and_optional_blank_values(
     assert resolved == valid_cookies
 
 
-def test_systemd_units_match_entrypoints_raghu_user_and_sigterm() -> None:
+def test_systemd_units_match_entrypoints_codera1ex_user_and_sigterm() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     systemd_dir = repo_root / "deploy" / "systemd"
     expected_units = {
-        "fetchium-bot.service": ("bot.main", "bot/main.py"),
-        "fetchium-cleanup.service": ("workers.cleanup_worker", "workers/cleanup_worker.py"),
-        "fetchium-discovery@.service": ("workers.discovery_worker", "workers/discovery_worker.py"),
-        "fetchium-processing@.service": (
+        "mediasaveo-bot.service": ("bot.main", "bot/main.py"),
+        "mediasaveo-cleanup.service": ("workers.cleanup_worker", "workers/cleanup_worker.py"),
+        "mediasaveo-discovery@.service": (
+            "workers.discovery_worker",
+            "workers/discovery_worker.py",
+        ),
+        "mediasaveo-processing@.service": (
             "workers.processing_worker",
             "workers/processing_worker.py",
         ),
-        "fetchium-browser@.service": ("workers.browser_worker", "workers/browser_worker.py"),
+        "mediasaveo-browser@.service": ("workers.browser_worker", "workers/browser_worker.py"),
     }
 
     for unit_name, (module_name, rel_file) in expected_units.items():
         unit_text = (systemd_dir / unit_name).read_text(encoding="utf-8")
         assert (repo_root / rel_file).is_file()
-        assert "User=RAGHU" in unit_text
-        assert "Group=RAGHU" in unit_text
-        assert "WorkingDirectory=/opt/fetchium" in unit_text
-        assert "EnvironmentFile=/opt/fetchium/.env" in unit_text
-        assert f"ExecStart=/opt/fetchium/.venv/bin/python -m {module_name}" in unit_text
+        assert "User=codera1ex" in unit_text
+        assert "Group=codera1ex" in unit_text
+        assert "WorkingDirectory=/home/codera1ex/MediaSaveo" in unit_text
+        assert "EnvironmentFile=/home/codera1ex/MediaSaveo/.env" in unit_text
+        assert (
+            f"ExecStart=/home/codera1ex/MediaSaveo/.venv/bin/python -m {module_name}" in unit_text
+        )
         assert "KillSignal=SIGTERM" in unit_text
 
 

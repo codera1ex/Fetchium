@@ -17,7 +17,7 @@ from core.contracts.media import (
     ProcessedOutput,
     ProcessingRequest,
 )
-from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.processing.workspace import JobWorkspace, sanitize_filename
 
 SubprocessRunner = Callable[[list[str], int], Awaitable[tuple[int, bytes, bytes]]]
@@ -50,7 +50,7 @@ async def default_subprocess_runner(
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
         await proc.wait()
-        raise FetchiumError(
+        raise MediaSaveoError(
             ErrorCode.JOB_TIMEOUT,
             f"Subprocess timed out after {timeout_seconds}s: {cmd[0]}",
         ) from exc
@@ -68,19 +68,19 @@ def _validate_stream_probe(
     err_code = ErrorCode.PROCESSING_FAILED if is_output else ErrorCode.FORMAT_UNAVAILABLE
     if output_kind == OutputKind.VIDEO_MP4:
         if not probe.video_codec:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 err_code,
                 "Media contains no valid video stream (audio-only or corrupted).",
             )
         if (probe.width is not None and probe.width <= 0) or (
             probe.height is not None and probe.height <= 0
         ):
-            raise FetchiumError(
+            raise MediaSaveoError(
                 err_code,
                 "Media contains zero-dimension video frames.",
             )
         if probe.duration_seconds is not None and probe.duration_seconds <= 0:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 err_code,
                 "Media has zero duration.",
             )
@@ -90,7 +90,7 @@ def _validate_stream_probe(
         output_kind in {OutputKind.AUDIO_MP3, OutputKind.AUDIO_M4A, OutputKind.VOICE_OPUS}
         and not probe.audio_codec
     ):
-        raise FetchiumError(err_code, "Media contains no valid audio stream.")
+        raise MediaSaveoError(err_code, "Media contains no valid audio stream.")
 
 
 def is_telegram_native_mp4(probe: MediaProbeResult) -> bool:
@@ -266,12 +266,12 @@ class FFmpegProcessor:
         returncode, stdout, stderr = await self._runner(cmd, 30)
         if returncode != 0:
             err = stderr.decode("utf-8", errors="replace").strip()
-            raise FetchiumError(ErrorCode.PROCESSING_FAILED, f"ffprobe failed: {err}")
+            raise MediaSaveoError(ErrorCode.PROCESSING_FAILED, f"ffprobe failed: {err}")
 
         try:
             payload: dict[str, Any] = json.loads(stdout.decode("utf-8"))
         except ValueError as exc:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.PROCESSING_FAILED, "Invalid ffprobe JSON output."
             ) from exc
 
@@ -425,7 +425,7 @@ class FFmpegProcessor:
     ) -> ProcessedOutput:
         """Probe input, run FFmpeg processing (or passthrough images), and validate output."""
         if not input_path.exists() or input_path.stat().st_size == 0:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.PROCESSING_FAILED,
                 "Input file is missing or empty for processing.",
             )
@@ -460,14 +460,14 @@ class FFmpegProcessor:
         returncode, _stdout, stderr = await self._runner(cmd, self._timeout_seconds)
         if returncode != 0:
             err = stderr.decode("utf-8", errors="replace").strip()
-            raise FetchiumError(ErrorCode.PROCESSING_FAILED, f"ffmpeg failed: {err}")
+            raise MediaSaveoError(ErrorCode.PROCESSING_FAILED, f"ffmpeg failed: {err}")
 
         if not output_path.exists() or output_path.stat().st_size == 0:
-            raise FetchiumError(ErrorCode.PROCESSING_FAILED, "Processed output file is empty.")
+            raise MediaSaveoError(ErrorCode.PROCESSING_FAILED, "Processed output file is empty.")
 
         file_size = output_path.stat().st_size
         if file_size > request.max_file_size_bytes:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.FILE_TOO_LARGE,
                 f"Processed output ({file_size} bytes) exceeds limit.",
             )
@@ -528,7 +528,7 @@ class FFmpegProcessor:
         returncode, _stdout, stderr = await self._runner(cmd, self._timeout_seconds)
         if returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
             err = stderr.decode("utf-8", errors="replace").strip()
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.PROCESSING_FAILED,
                 f"Failed to normalize image to JPEG: {err or 'empty output'}",
             )
@@ -543,16 +543,16 @@ class FFmpegProcessor:
         """Validate magic bytes and normalize/passthrough images cleanly without key errors."""
         file_size = input_path.stat().st_size
         if file_size == 0:
-            raise FetchiumError(ErrorCode.PROCESSING_FAILED, "Downloaded image file is empty.")
+            raise MediaSaveoError(ErrorCode.PROCESSING_FAILED, "Downloaded image file is empty.")
         if file_size > request.max_file_size_bytes:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.FILE_TOO_LARGE,
                 f"Downloaded image ({file_size} bytes) exceeds limit.",
             )
 
         magic = detect_image_magic(input_path)
         if magic is None:
-            raise FetchiumError(
+            raise MediaSaveoError(
                 ErrorCode.PROCESSING_FAILED,
                 "Downloaded content is not a valid image file.",
             )
