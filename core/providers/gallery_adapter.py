@@ -30,24 +30,45 @@ from core.security.cookies import resolve_operator_cookies_path
 from core.security.ssrf import SSRFError, validate_url
 from core.security.url_normalizer import normalize_url
 
-_GALLERY_RESTRICTED_MARKERS = (
-    "login",
-    "sign in",
-    "401 unauthorized",
-    "403 forbidden",
-    "private",
-    "authentication",
-    "cookies",
-    "account is private",
-)
-
 RunnerFn = Callable[[list[str], int], Awaitable[tuple[int, bytes, bytes]]]
 
 
 def _classify_gallery_error(stderr_text: str) -> MediaSaveoError:
     lowered = stderr_text.lower()
-    if any(marker in lowered for marker in _GALLERY_RESTRICTED_MARKERS):
-        return MediaSaveoError(ErrorCode.ACCESS_RESTRICTED, stderr_text)
+    if any(marker in lowered for marker in ("cloudflare", "anti-bot", "just a moment", "cf-ray")):
+        return MediaSaveoError(
+            ErrorCode.SOURCE_UNAVAILABLE,
+            stderr_text,
+            user_message=(
+                "This website blocked automated extraction (Cloudflare / anti-bot challenge). "
+                "Please try again later."
+            ),
+        )
+    if any(
+        marker in lowered
+        for marker in (
+            "login",
+            "sign in",
+            "private",
+            "authentication",
+            "cookies",
+            "account is private",
+        )
+    ):
+        return MediaSaveoError(
+            ErrorCode.ACCESS_RESTRICTED,
+            stderr_text,
+            user_message=(
+                "This media is private, paywalled, or requires account login, "
+                "which is not supported."
+            ),
+        )
+    if any(marker in lowered for marker in ("401 unauthorized", "403 forbidden")):
+        return MediaSaveoError(
+            ErrorCode.ACCESS_RESTRICTED,
+            stderr_text,
+            user_message="Access was denied by the upstream server (HTTP 403/401).",
+        )
     if "unsupported" in lowered or "no suitable extractor" in lowered:
         return MediaSaveoError(ErrorCode.SOURCE_UNSUPPORTED, stderr_text)
     return MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, stderr_text)

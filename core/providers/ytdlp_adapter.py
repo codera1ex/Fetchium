@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import importlib.util
 import shutil
 import time
 from pathlib import Path
@@ -37,13 +38,32 @@ from core.security.url_normalizer import normalize_url
 _DEFAULT_EXPAND_SHORT_URL_SAFELY = expand_short_url_safely
 logger = get_logger("core.providers.ytdlp")
 
-_RESTRICTED_MARKERS = (
+_DRM_MARKERS = (
     "drm protected",
     "is drm",
     "has drm",
     "widevine",
     "fairplay",
     "playready",
+)
+
+_CLOUDFLARE_CHALLENGE_MARKERS = (
+    "cloudflare",
+    "anti-bot",
+    "just a moment",
+    "cf-ray",
+    "try again with --extractor-args",
+    "generic:impersonate",
+    "impersonate target",
+    "impersonate",
+)
+
+_GEO_MARKERS = (
+    "geo-restricted",
+    "not available in your country",
+)
+
+_LOGIN_OR_PRIVATE_MARKERS = (
     "private video",
     "this video is private",
     "sign in",
@@ -55,10 +75,18 @@ _RESTRICTED_MARKERS = (
     "paywall",
     "use --cookies",
     "cookies are needed",
-    "geo-restricted",
-    "not available in your country",
+)
+
+_HTTP_AUTH_STATUS_MARKERS = (
     "http error 403",
     "http error 401",
+)
+
+_RESTRICTED_MARKERS = (
+    *_DRM_MARKERS,
+    *_GEO_MARKERS,
+    *_LOGIN_OR_PRIVATE_MARKERS,
+    *_HTTP_AUTH_STATUS_MARKERS,
 )
 
 
@@ -94,10 +122,42 @@ def resolve_external_downloader(preference: str | None) -> str | None:
     return preference if shutil.which(preference) is not None else None
 
 
+def is_cloudflare_or_bot_403_error(exc: Exception) -> bool:
+    """Return True when yt-dlp failed on a Cloudflare or anti-bot HTTP 403 challenge."""
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _CLOUDFLARE_CHALLENGE_MARKERS):
+        return True
+    return "http error 403" in msg and "challenge" in msg
+
+
+def resolve_impersonate_target(preferred: str = "chrome") -> Any | None:
+    """Return a yt-dlp ImpersonateTarget if curl_cffi / impersonation is available."""
+    if importlib.util.find_spec("curl_cffi") is None:
+        return None
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget  # type: ignore[import-untyped]
+
+        probe_ydl = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True})
+        available_getter = getattr(probe_ydl, "_get_available_impersonate_targets", None)
+        if callable(available_getter):
+            available = available_getter()
+            if not available:
+                return None
+            for target, _handler in available:
+                if getattr(target, "client", None) == preferred:
+                    return target
+            return available[0][0]
+        return ImpersonateTarget.from_str(preferred)
+    except Exception:
+        return None
+
+
 def is_transient_range_or_conn_error(exc: Exception) -> bool:
     """Return True for chunked-range, reset, fragment, stall, or timeout download errors."""
     if isinstance(exc, (TimeoutError, ConnectionResetError)):
         return True
+    if is_cloudflare_or_bot_403_error(exc):
+        return False
     msg = str(exc).lower()
     if any(marker in msg for marker in _RESTRICTED_MARKERS):
         return False
@@ -176,8 +236,38 @@ def _resolve_nonempty_download(downloaded_path: Path, workspace_dir: Path) -> Pa
 
 def _classify_ytdlp_error(exc: Exception) -> MediaSaveoError:
     msg = str(exc).lower()
-    if any(marker in msg for marker in _RESTRICTED_MARKERS):
+    if is_cloudflare_or_bot_403_error(exc):
+        return MediaSaveoError(
+            ErrorCode.SOURCE_UNAVAILABLE,
+            str(exc),
+            user_message=(
+                "This website blocked automated extraction (Cloudflare / anti-bot challenge). "
+                "Please try again later."
+            ),
+        )
+    if any(marker in msg for marker in _DRM_MARKERS):
         return MediaSaveoError(ErrorCode.ACCESS_RESTRICTED, str(exc))
+    if any(marker in msg for marker in _GEO_MARKERS):
+        return MediaSaveoError(
+            ErrorCode.ACCESS_RESTRICTED,
+            str(exc),
+            user_message="This media is geo-restricted and not available from the server region.",
+        )
+    if any(marker in msg for marker in _LOGIN_OR_PRIVATE_MARKERS):
+        return MediaSaveoError(
+            ErrorCode.ACCESS_RESTRICTED,
+            str(exc),
+            user_message=(
+                "This media is private, paywalled, or requires account login, "
+                "which is not supported."
+            ),
+        )
+    if any(marker in msg for marker in _HTTP_AUTH_STATUS_MARKERS):
+        return MediaSaveoError(
+            ErrorCode.ACCESS_RESTRICTED,
+            str(exc),
+            user_message="Access to this media was denied by the upstream server (HTTP 403/401).",
+        )
     if "unsupported url" in msg:
         return MediaSaveoError(ErrorCode.SOURCE_UNSUPPORTED, str(exc))
     if "timed out" in msg or "timeout" in msg:
@@ -348,25 +438,51 @@ class YtDlpAdapter(BaseProviderAdapter):
             )
         except TimeoutError as exc:
             raise MediaSaveoError(ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out.") from exc
-        except yt_dlp.utils.DownloadError as exc:
-            classified = _classify_ytdlp_error(exc)
-            if is_pinterest_url(target_url) and classified.code in {
-                ErrorCode.ACCESS_RESTRICTED,
-                ErrorCode.SOURCE_UNSUPPORTED,
-                ErrorCode.SOURCE_UNAVAILABLE,
-                ErrorCode.FORMAT_UNAVAILABLE,
-            }:
-                with contextlib.suppress(MediaSaveoError):
-                    pin_fallback = await discover_webpage_fallback(
-                        target_url,
-                        allow_non_standard_ports=self._allow_non_standard_ports,
+        except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as exc:
+            if is_cloudflare_or_bot_403_error(exc):
+                impersonate_target = resolve_impersonate_target()
+                if impersonate_target is not None:
+                    logger.warning(
+                        "ytdlp_discovery_cloudflare_impersonate_retry",
+                        error=str(exc),
                     )
-                    if pin_fallback is not None:
-                        fb_extract_ms = round((time.perf_counter() - t_extract) * 1000.0, 2)
-                        return pin_fallback.model_copy(
-                            update={"redirect_ms": redirect_ms, "extract_ms": fb_extract_ms}
+                    imp_opts = dict(opts)
+                    imp_opts["impersonate"] = impersonate_target
+                    try:
+                        info = await asyncio.wait_for(
+                            asyncio.to_thread(self._extract_info_sync, target_url, imp_opts),
+                            timeout=self._discover_timeout,
                         )
-            raise classified from exc
+                    except TimeoutError as imp_to_exc:
+                        raise MediaSaveoError(
+                            ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out."
+                        ) from imp_to_exc
+                    except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as imp_exc:
+                        exc = imp_exc
+                else:
+                    logger.info("ytdlp_impersonate_unavailable", stage="discovery")
+
+            if not info:
+                classified = _classify_ytdlp_error(exc)
+                if (
+                    is_pinterest_url(target_url) or is_cloudflare_or_bot_403_error(exc)
+                ) and classified.code in {
+                    ErrorCode.ACCESS_RESTRICTED,
+                    ErrorCode.SOURCE_UNSUPPORTED,
+                    ErrorCode.SOURCE_UNAVAILABLE,
+                    ErrorCode.FORMAT_UNAVAILABLE,
+                }:
+                    with contextlib.suppress(MediaSaveoError):
+                        pin_fallback = await discover_webpage_fallback(
+                            target_url,
+                            allow_non_standard_ports=self._allow_non_standard_ports,
+                        )
+                        if pin_fallback is not None:
+                            fb_extract_ms = round((time.perf_counter() - t_extract) * 1000.0, 2)
+                            return pin_fallback.model_copy(
+                                update={"redirect_ms": redirect_ms, "extract_ms": fb_extract_ms}
+                            )
+                raise classified from exc
         extract_ms = round((time.perf_counter() - t_extract) * 1000.0, 2)
         logger.info(
             "ytdlp_discovery_timings",
@@ -658,10 +774,46 @@ class YtDlpAdapter(BaseProviderAdapter):
 
         try:
             downloaded_path = await _execute_attempt(opts)
-        except (TimeoutError, yt_dlp.utils.DownloadError) as exc:
-            if isinstance(exc, yt_dlp.utils.DownloadError) and _is_format_unavailable_retryable(
-                exc
-            ):
+        except (TimeoutError, yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as exc:
+            if isinstance(
+                exc, (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError)
+            ) and is_cloudflare_or_bot_403_error(exc):
+                impersonate_target = resolve_impersonate_target()
+                if impersonate_target is not None:
+                    logger.warning(
+                        "ytdlp_download_cloudflare_impersonate_retry",
+                        job_id=request.job_id,
+                        error=str(exc),
+                    )
+                    _clean_partial_files(workspace_dir)
+                    imp_opts = dict(opts)
+                    imp_opts["impersonate"] = impersonate_target
+                    imp_opts.pop("http_chunk_size", None)
+                    imp_opts.pop("external_downloader", None)
+                    imp_opts.pop("external_downloader_args", None)
+                    try:
+                        downloaded_path = await _execute_attempt(imp_opts)
+                        if downloaded_path.stat().st_size > request.max_file_size_bytes:
+                            raise MediaSaveoError(
+                                ErrorCode.FILE_TOO_LARGE, "Downloaded file exceeds max size limit."
+                            )
+                        return downloaded_path
+                    except TimeoutError as imp_to_exc:
+                        raise MediaSaveoError(
+                            ErrorCode.JOB_TIMEOUT, "Media download timed out."
+                        ) from imp_to_exc
+                    except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as imp_dl_exc:
+                        exc = imp_dl_exc
+                else:
+                    logger.info(
+                        "ytdlp_impersonate_unavailable",
+                        job_id=request.job_id,
+                        stage="download",
+                    )
+
+            if isinstance(
+                exc, (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError)
+            ) and _is_format_unavailable_retryable(exc):
                 resilient_fmt = _resilient_fallback_selector()
                 if resilient_fmt != req_fmt:
                     logger.warning(
