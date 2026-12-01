@@ -1,0 +1,19 @@
+FROM mcr.microsoft.com/playwright/python:v1.48.0-noble
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+COPY pyproject.toml ./
+COPY core ./core
+COPY workers ./workers
+COPY database ./database
+
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir ".[browser]" && \
+    playwright install chromium
+
+USER pwuser
+
+CMD ["python", "-m", "workers.browser_worker"]

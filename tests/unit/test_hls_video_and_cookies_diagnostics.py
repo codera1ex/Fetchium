@@ -1,0 +1,299 @@
+"""Regression tests for HLS Conflicting range, audio-only video prevention, and cookie logs."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+import yt_dlp  # type: ignore[import-untyped]
+
+from bot.services.delivery_transport import AiogramDeliveryTransport
+from core.contracts.media import MediaFormat, OutputKind, ProcessedOutput, ProcessingRequest
+from core.delivery.router import HybridDeliveryRouter
+from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.processing.ffmpeg_processor import FFmpegProcessor
+from core.processing.workspace import JobWorkspace
+from core.providers.format_normalizer import normalize_ytdlp_formats
+from core.providers.ytdlp_adapter import YtDlpAdapter
+from core.security.cookies import clear_cookies_warning_cache, resolve_operator_cookies_path
+from workers.processing_worker import process_media_task
+
+
+def test_normalize_ytdlp_formats_never_emits_bare_bestaudio_for_video() -> None:
+    raw = [
+        {
+            "format_id": "V_HLSV3_MOBILE-293",
+            "ext": "mp4",
+            "height": 720,
+            "vcodec": "avc1",
+            "acodec": "none",
+            "protocol": "m3u8_native",
+            "tbr": 900,
+        },
+        {
+            "format_id": "A_128",
+            "ext": "m4a",
+            "vcodec": "none",
+            "acodec": "mp4a.40.2",
+            "abr": 128,
+        },
+    ]
+    formats = normalize_ytdlp_formats(raw, duration_seconds=20)
+    video_fmt = next(f for f in formats if f.format_signature == "mp4_720p")
+    branches = video_fmt.format_id.split("/")
+    assert "bestaudio" not in branches
+    assert branches[0] == "V_HLSV3_MOBILE-293+bestaudio[ext=m4a]"
+    assert branches[1] == "V_HLSV3_MOBILE-293+bestaudio"
+    assert branches[2] == "V_HLSV3_MOBILE-293"
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_hls_sanitizes_legacy_bestaudio_and_retries_silent_empty_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("core.providers.ytdlp_adapter.validate_url", AsyncMock(return_value=None))
+    monkeypatch.setattr("core.providers.ytdlp_adapter.shutil.which", lambda _name: None)
+
+    attempts: list[dict[str, object]] = []
+
+    def fake_download_sync(_self: YtDlpAdapter, _url: str, opts: dict[str, object]) -> Path:
+        attempts.append(dict(opts))
+        out = tmp_path / "pin_hls.mp4"
+        if len(attempts) == 1:
+            # Simulate Conflicting range returning a 0-byte empty file without raising
+            out.write_bytes(b"")
+            return out
+        if len(attempts) == 2:
+            raise yt_dlp.utils.DownloadError("Conflicting range. (start=876 > end=875)")
+        out.write_bytes(b"valid-hls-mp4-video-bytes")
+        return out
+
+    monkeypatch.setattr(YtDlpAdapter, "_download_sync", fake_download_sync)
+
+    adapter = YtDlpAdapter(concurrent_fragments=6)
+    req = ProcessingRequest(
+        job_id="job-legacy-hls",
+        provider_id="ytdlp",
+        source_url="https://www.pinterest.com/pin/123456/",
+        selected_format=MediaFormat(
+            format_id="V_HLSV3_MOBILE-293+bestaudio[ext=m4a]/bestaudio/V_HLSV3_MOBILE-293",
+            format_signature="mp4_720p",
+            label="720p MP4",
+            ext="mp4",
+            output_kind=OutputKind.VIDEO_MP4,
+            needs_merge=True,
+        ),
+    )
+
+    result = await adapter.download(req, tmp_path)
+    assert result.exists()
+    assert result.stat().st_size > 0
+    assert len(attempts) == 3
+
+    # Bare '/bestaudio/' must be stripped from every attempt, and http_chunk_size omitted for HLS
+    for attempt in attempts:
+        fmt_branches = str(attempt["format"]).split("/")
+        assert "bestaudio" not in fmt_branches
+        assert "http_chunk_size" not in attempt
+    assert attempts[2]["hls_prefer_native"] is False
+    assert attempts[2]["external_downloader"] == {"m3u8": "ffmpeg"}
+
+
+@pytest.mark.asyncio
+async def test_ffmpeg_rejects_audio_only_video_input_and_router_rejects_empty_output(
+    tmp_path: Path,
+) -> None:
+    async def audio_only_probe_runner(cmd: list[str], _timeout: int) -> tuple[int, bytes, bytes]:
+        if cmd[0] == "ffprobe":
+            payload = {
+                "format": {"duration": "15.0", "format_name": "mp4"},
+                "streams": [{"codec_type": "audio", "codec_name": "aac"}],
+            }
+            return 0, json.dumps(payload).encode("utf-8"), b""
+        raise AssertionError("ffmpeg should not run when input lacks video stream")
+
+    processor = FFmpegProcessor(runner=audio_only_probe_runner)
+    async with JobWorkspace(tmp_path, "job-no-video") as ws:
+        bad_in = ws.safe_path("audio_only.mp4")
+        bad_in.write_bytes(b"aac-only-payload")
+        req = ProcessingRequest(
+            job_id="job-no-video",
+            provider_id="ytdlp",
+            source_url="https://example.com/v",
+            selected_format=MediaFormat(
+                format_id="V_HLSV3_MOBILE-293",
+                format_signature="mp4_720p",
+                label="720p MP4",
+                ext="mp4",
+                output_kind=OutputKind.VIDEO_MP4,
+            ),
+            output_kind=OutputKind.VIDEO_MP4,
+        )
+        with pytest.raises(FetchiumError) as exc_info:
+            await processor.process(req, bad_in, ws)
+        assert exc_info.value.code == ErrorCode.FORMAT_UNAVAILABLE
+
+    empty_file = tmp_path / "empty.mp4"
+    empty_file.write_bytes(b"")
+    router = HybridDeliveryRouter(transport=AiogramDeliveryTransport(MagicMock()))
+    with pytest.raises(FetchiumError) as deliver_exc:
+        await router.deliver_file(
+            chat_id=1,
+            url_hash="h1",
+            format_signature="mp4_720p",
+            output=ProcessedOutput(
+                file_path=empty_file,
+                output_kind=OutputKind.VIDEO_MP4,
+                file_size_bytes=128,
+            ),
+        )
+    assert deliver_exc.value.code == ErrorCode.PROCESSING_FAILED
+
+
+@pytest.mark.asyncio
+async def test_processing_worker_switches_to_fallback_when_video_stream_missing(
+    tmp_path: Path,
+) -> None:
+    job_id = uuid4()
+    hls_fmt = MediaFormat(
+        format_id="V_HLSV3_MOBILE-293",
+        format_signature="mp4_720p",
+        label="720p MP4",
+        ext="mp4",
+        output_kind=OutputKind.VIDEO_MP4,
+        height=720,
+        needs_merge=True,
+    )
+    prog_fmt = MediaFormat(
+        format_id="V_480P",
+        format_signature="mp4_480p",
+        label="480p MP4",
+        ext="mp4",
+        output_kind=OutputKind.VIDEO_MP4,
+        height=480,
+        needs_merge=False,
+    )
+    fake_job = SimpleNamespace(
+        id=job_id,
+        url_hash="pinhash",
+        normalized_url="https://www.pinterest.com/pin/1/",
+        provider_id="ytdlp",
+        media_items=[
+            SimpleNamespace(
+                item_index=0,
+                title="Pin Video",
+                source_media_url="https://www.pinterest.com/pin/1/",
+                available_formats={
+                    "formats": [hls_fmt.model_dump(mode="json"), prog_fmt.model_dump(mode="json")]
+                },
+            )
+        ],
+    )
+    job_repo = MagicMock()
+    job_repo.get_owned_job = AsyncMock(return_value=fake_job)
+    job_repo.update_status = AsyncMock()
+
+    queue = MagicMock()
+    queue.is_cancelled = AsyncMock(return_value=False)
+    queue.publish_progress = AsyncMock()
+    queue.release_user_slot = AsyncMock()
+
+    downloaded_formats: list[str] = []
+
+    async def fake_download(
+        req: ProcessingRequest,
+        ws_dir: Path,
+        **_kwargs: object,
+    ) -> Path:
+        downloaded_formats.append(req.selected_format.format_id)
+        p = ws_dir / f"{req.selected_format.format_id}.mp4"
+        p.write_bytes(b"bytes")
+        return p
+
+    adapter = MagicMock()
+    adapter.provider_id = "ytdlp"
+    adapter.download = AsyncMock(side_effect=fake_download)
+    registry = MagicMock()
+    registry.get_by_id.return_value = adapter
+
+    out_ok = tmp_path / "ok.mp4"
+    out_ok.write_bytes(b"real-video")
+
+    async def fake_process(
+        req: ProcessingRequest, _raw: Path, _ws: JobWorkspace
+    ) -> ProcessedOutput:
+        if req.selected_format.format_id == "V_HLSV3_MOBILE-293":
+            raise FetchiumError(ErrorCode.FORMAT_UNAVAILABLE, "no video stream")
+        return ProcessedOutput(
+            file_path=out_ok,
+            output_kind=OutputKind.VIDEO_MP4,
+            file_size_bytes=len(b"real-video"),
+            width=854,
+            height=480,
+            duration_seconds=10,
+            audio_codec="aac",
+        )
+
+    processor = MagicMock()
+    processor.process = AsyncMock(side_effect=fake_process)
+
+    delivery_router = MagicMock(spec=HybridDeliveryRouter)
+    delivery_router.try_deliver_cached = AsyncMock(return_value=None)
+    delivery_router.deliver_file = AsyncMock(
+        return_value=SimpleNamespace(delivered_message_ids=(901,))
+    )
+
+    from core.queue.job_queue import ProcessingTask
+
+    await process_media_task(
+        ProcessingTask(
+            job_id=str(job_id),
+            user_id=55,
+            chat_id=55,
+            status_message_id=12,
+            item_index=0,
+            format_signature="mp4_720p",
+        ),
+        job_repo=job_repo,
+        queue=queue,
+        registry=registry,
+        processor=processor,
+        delivery_router=delivery_router,
+        temp_root=tmp_path,
+        max_file_size_bytes=50_000_000,
+    )
+    assert downloaded_formats == ["V_HLSV3_MOBILE-293", "V_480P"]
+    assert delivery_router.deliver_file.await_count >= 1
+
+
+def test_missing_cookies_logs_clear_diagnostic_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_cookies_warning_cache()
+    missing = tmp_path / "missing_cookies.txt"
+
+    warn_calls: list[tuple[str, dict[str, object]]] = []
+    debug_calls: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(
+        "core.security.cookies.logger.warning",
+        lambda event, **kw: warn_calls.append((event, kw)),
+    )
+    monkeypatch.setattr(
+        "core.security.cookies.logger.debug",
+        lambda event, **kw: debug_calls.append((event, kw)),
+    )
+
+    assert resolve_operator_cookies_path(missing) is None
+    assert resolve_operator_cookies_path(missing) is None
+
+    assert len(warn_calls) == 1
+    event, fields = warn_calls[0]
+    assert event == "operator_cookies_unavailable"
+    assert fields["status"] == "missing"
+    assert "OPERATOR_COOKIES_PATH" in str(fields["hint"])
+    assert len(debug_calls) == 1
+    clear_cookies_warning_cache()

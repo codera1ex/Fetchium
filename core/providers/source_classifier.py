@@ -1,0 +1,119 @@
+"""Source platform classification and 1-minute safety auto-delete rules."""
+
+from dataclasses import dataclass
+from html import escape
+from urllib.parse import urlsplit
+
+_CORE_TRUSTED_PLATFORMS: dict[str, str] = {
+    "youtube.com": "YouTube",
+    "youtu.be": "YouTube",
+    "music.youtube.com": "YouTube",
+    "youtube-nocookie.com": "YouTube",
+    "instagram.com": "Instagram",
+    "instagr.am": "Instagram",
+    "pinterest.com": "Pinterest",
+    "pin.it": "Pinterest",
+}
+
+_KNOWN_OTHER_PLATFORMS: dict[str, str] = {
+    "tiktok.com": "TikTok",
+    "vm.tiktok.com": "TikTok",
+    "vt.tiktok.com": "TikTok",
+    "x.com": "X (Twitter)",
+    "twitter.com": "X (Twitter)",
+    "t.co": "X (Twitter)",
+    "reddit.com": "Reddit",
+    "redd.it": "Reddit",
+    "v.redd.it": "Reddit",
+    "vimeo.com": "Vimeo",
+    "player.vimeo.com": "Vimeo",
+    "twitch.tv": "Twitch",
+    "clips.twitch.tv": "Twitch",
+    "facebook.com": "Facebook",
+    "fb.watch": "Facebook",
+    "dailymotion.com": "Dailymotion",
+    "soundcloud.com": "SoundCloud",
+}
+
+SAFETY_AUTODELETE_SECONDS = 60
+
+
+@dataclass(frozen=True, slots=True)
+class SourceClassification:
+    """Normalized source name and safety auto-delete policy for a URL."""
+
+    source_name: str
+    is_core_trusted: bool
+    auto_delete_seconds: int | None
+
+
+def _match_domain(host: str, mapping: dict[str, str]) -> str | None:
+    clean = host.lower().rstrip(".")
+    for domain, label in mapping.items():
+        if clean == domain or clean.endswith(f".{domain}"):
+            return label
+    return None
+
+
+def classify_source(url: str, *, provider_id: str | None = None) -> SourceClassification:
+    """Classify URL into normalized source name and core-platform safety policy."""
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+
+    # Handle regional Pinterest domains (e.g., pinterest.co.uk, in.pinterest.com)
+    if (
+        _match_domain(host, _CORE_TRUSTED_PLATFORMS) is not None
+        or host.startswith("pinterest.")
+        or ".pinterest." in host
+    ):
+        matched = _match_domain(host, _CORE_TRUSTED_PLATFORMS) or "Pinterest"
+        return SourceClassification(
+            source_name=matched,
+            is_core_trusted=True,
+            auto_delete_seconds=None,
+        )
+
+    other = _match_domain(host, _KNOWN_OTHER_PLATFORMS)
+    if other is not None:
+        return SourceClassification(
+            source_name=other,
+            is_core_trusted=False,
+            auto_delete_seconds=SAFETY_AUTODELETE_SECONDS,
+        )
+
+    if host:
+        label = host.capitalize()
+    elif provider_id:
+        label = provider_id.replace("_", " ").title()
+    else:
+        label = "External Web"
+
+    return SourceClassification(
+        source_name=label,
+        is_core_trusted=False,
+        auto_delete_seconds=SAFETY_AUTODELETE_SECONDS,
+    )
+
+
+def build_delivery_caption(
+    title: str,
+    classification: SourceClassification,
+    *,
+    is_companion_audio: bool = False,
+) -> str:
+    """Build clean HTML delivery caption mentioning source and safety auto-delete rule."""
+    safe_title = escape(title[:220])
+    safe_source = escape(classification.source_name)
+    prefix = "🎵 " if is_companion_audio else "🎬 "
+    lines = [
+        f"{prefix}<b>{safe_title}</b>",
+        f"📌 <b>Source:</b> <code>{safe_source}</code>",
+    ]
+    if not classification.is_core_trusted:
+        lines.append(
+            "\n<blockquote>⏳ <b>Safety Notice:</b> Links outside YouTube, Instagram, "
+            "and Pinterest are temporary safety downloads and will be automatically "
+            "deleted in <b>1 minute</b>.</blockquote>"
+        )
+    return "\n".join(lines)

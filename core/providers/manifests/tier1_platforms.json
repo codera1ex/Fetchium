@@ -1,0 +1,72 @@
+[
+  {
+    "provider_id": "youtube",
+    "display_name": "YouTube",
+    "tier": "tier1",
+    "domains": ["youtube.com", "youtu.be", "music.youtube.com"],
+    "capabilities": ["video", "audio", "subtitles", "playlist"],
+    "requires_browser": false,
+    "status": "verified",
+    "ie_name": "Youtube"
+  },
+  {
+    "provider_id": "instagram",
+    "display_name": "Instagram",
+    "tier": "tier1",
+    "domains": ["instagram.com", "instagr.am"],
+    "capabilities": ["video", "image", "album", "audio"],
+    "requires_browser": false,
+    "status": "verified",
+    "ie_name": "Instagram"
+  },
+  {
+    "provider_id": "tiktok",
+    "display_name": "TikTok",
+    "tier": "tier1",
+    "domains": ["tiktok.com", "vm.tiktok.com", "vt.tiktok.com"],
+    "capabilities": ["video", "audio", "image"],
+    "requires_browser": false,
+    "status": "verified",
+    "ie_name": "TikTok"
+  },
+  {
+    "provider_id": "twitter",
+    "display_name": "X (Twitter)",
+    "tier": "tier1",
+    "domains": ["x.com", "twitter.com", "t.co"],
+    "capabilities": ["video", "image", "album", "audio"],
+    "requires_browser": false,
+    "status": "verified",
+    "ie_name": "Twitter"
+  },
+  {
+    "provider_id": "reddit",
+    "display_name": "Reddit",
+    "tier": "tier1",
+    "domains": ["reddit.com", "redd.it", "v.redd.it"],
+    "capabilities": ["video", "image", "album", "audio"],
+    "requires_browser": false,
+    "status": "verified",
+    "ie_name": "Reddit"
+  },
+  {
+    "provider_id": "vimeo",
+    "display_name": "Vimeo",
+    "tier": "tier1",
+    "domains": ["vimeo.com", "player.vimeo.com"],
+    "capabilities": ["video", "audio", "subtitles"],
+    "requires_browser": false,
+    "status": "verified",
+    "ie_name": "Vimeo"
+  },
+  {
+    "provider_id": "twitch",
+    "display_name": "Twitch",
+    "tier": "tier1",
+    "domains": ["twitch.tv", "clips.twitch.tv"],
+    "capabilities": ["video", "audio"],
+    "requires_browser": false,
+    "status": "verified",
+    "ie_name": "TwitchClips"
+  }
+]

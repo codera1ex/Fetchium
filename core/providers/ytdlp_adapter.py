@@ -1,0 +1,649 @@
+"""Controlled, SSRF-hardened yt-dlp provider adapter."""
+
+import asyncio
+import contextlib
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import yt_dlp  # type: ignore[import-untyped]
+
+from core.contracts.media import (
+    DiscoveryCountKind,
+    DiscoveryResult,
+    MediaItem,
+    ProcessingRequest,
+)
+from core.errors.taxonomy import ErrorCode, FetchiumError
+from core.logging import get_logger
+from core.providers.base import BaseProviderAdapter, ProgressCallback
+from core.providers.format_normalizer import normalize_ytdlp_formats
+from core.providers.webpage_fallback import (
+    DEFAULT_BROWSER_USER_AGENT,
+    build_request_headers,
+    discover_webpage_fallback,
+    expand_short_url_safely,
+    get_shared_http_client,
+    is_pin_shortlink,
+    is_pinterest_url,
+)
+from core.security.cookies import resolve_operator_cookies_path
+from core.security.ssrf import SSRFError, validate_redirect_hop, validate_url, verify_pinned_ip
+from core.security.url_normalizer import normalize_url
+
+logger = get_logger("core.providers.ytdlp")
+
+_RESTRICTED_MARKERS = (
+    "drm",
+    "widevine",
+    "fairplay",
+    "private video",
+    "sign in",
+    "login",
+    "members-only",
+    "members only",
+    "subscription",
+    "paywall",
+    "cookies",
+    "geo-restricted",
+    "not available in your country",
+    "http error 403",
+)
+
+
+_TRANSIENT_RANGE_CONN_MARKERS = (
+    "conflicting range",
+    "10054",
+    "connectionreseterror",
+    "connection reset",
+    "connection aborted",
+    "remote end closed",
+    "incomplete read",
+    "http error 416",
+    "requested range not satisfiable",
+    "unable to download video data",
+    "downloaded file is empty",
+    "empty file",
+    "fragment",
+    "timed out",
+    "timeout",
+    "aria2c",
+)
+
+
+def resolve_external_downloader(preference: str | None) -> str | None:
+    """Resolve optional external downloader binary (e.g., aria2c) if installed on PATH."""
+    if not preference:
+        return None
+    normalized = preference.strip().lower()
+    if normalized in {"none", "native", "off", "false"}:
+        return None
+    if normalized in {"auto", "aria2c"}:
+        return "aria2c" if shutil.which("aria2c") is not None else None
+    return preference if shutil.which(preference) is not None else None
+
+
+def is_transient_range_or_conn_error(exc: Exception) -> bool:
+    """Return True for chunked-range, reset, fragment, stall, or timeout download errors."""
+    if isinstance(exc, (TimeoutError, ConnectionResetError)):
+        return True
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _RESTRICTED_MARKERS):
+        return False
+    return any(marker in msg for marker in _TRANSIENT_RANGE_CONN_MARKERS)
+
+
+def _clean_partial_files(workspace_dir: Path) -> None:
+    for p in workspace_dir.iterdir():
+        lower_name = p.name.lower()
+        if p.is_file() and (
+            lower_name.endswith((".part", ".ytdl", ".aria2", ".temp")) or ".frag" in lower_name
+        ):
+            p.unlink(missing_ok=True)
+
+
+def _http_retry_sleep(n: int = 0, **kwargs: Any) -> float:
+    _ = kwargs
+    return float(min(0.5 + max(0, n) * 0.75, 2.5))
+
+
+def _sanitize_video_format_selector(format_id: str) -> str:
+    """Strip bare audio-only branches (e.g. '/bestaudio/') from video format selectors."""
+    branches = [part.strip() for part in format_id.split("/") if part.strip()]
+    kept = [
+        branch
+        for branch in branches
+        if not (
+            branch.lower() == "bestaudio"
+            or (branch.lower().startswith("bestaudio[") and "+" not in branch)
+        )
+    ]
+    if kept:
+        return "/".join(kept)
+    return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best[vcodec!=none]"
+
+
+def _is_hls_format_selector(format_id: str) -> bool:
+    lowered = format_id.lower()
+    return "hls" in lowered or "m3u8" in lowered
+
+
+def _resolve_nonempty_download(downloaded_path: Path, workspace_dir: Path) -> Path:
+    """Return a non-empty downloaded file path or raise DownloadError for empty/missing output."""
+    if downloaded_path.exists() and downloaded_path.stat().st_size > 0:
+        return downloaded_path
+    candidates = [p for p in workspace_dir.iterdir() if p.is_file() and p.stat().st_size > 0]
+    if candidates:
+        return max(candidates, key=lambda p: p.stat().st_size)
+    raise yt_dlp.utils.DownloadError("ERROR: The downloaded file is empty")
+
+
+def _classify_ytdlp_error(exc: Exception) -> FetchiumError:
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _RESTRICTED_MARKERS):
+        return FetchiumError(ErrorCode.ACCESS_RESTRICTED, str(exc))
+    if "unsupported url" in msg:
+        return FetchiumError(ErrorCode.SOURCE_UNSUPPORTED, str(exc))
+    if "timed out" in msg or "timeout" in msg:
+        return FetchiumError(ErrorCode.JOB_TIMEOUT, str(exc))
+    if (
+        "requested format is not available" in msg
+        or "no video formats found" in msg
+        or "no video could be found" in msg
+    ):
+        return FetchiumError(ErrorCode.FORMAT_UNAVAILABLE, str(exc))
+    return FetchiumError(ErrorCode.SOURCE_UNAVAILABLE, str(exc))
+
+
+class YtDlpAdapter(BaseProviderAdapter):
+    """Non-blocking yt-dlp adapter with SSRF validation, playlist caps, and operator cookies."""
+
+    provider_id = "ytdlp"
+
+    def __init__(
+        self,
+        *,
+        operator_cookies_path: Path | None = None,
+        allow_non_standard_ports: bool = False,
+        discover_timeout_seconds: int = 45,
+        download_timeout_seconds: int = 900,
+        concurrent_fragments: int = 6,
+        http_chunk_size: int = 10 * 1024 * 1024,
+        external_downloader: str | None = "auto",
+    ) -> None:
+        self._operator_cookies_path = operator_cookies_path
+        self._allow_non_standard_ports = allow_non_standard_ports
+        self._discover_timeout = discover_timeout_seconds
+        self._download_timeout = download_timeout_seconds
+        self._concurrent_fragments = max(1, concurrent_fragments)
+        self._http_chunk_size = max(0, http_chunk_size)
+        self._external_downloader = external_downloader
+
+    def can_handle(self, url: str) -> bool:
+        return url.strip().lower().startswith(("http://", "https://"))
+
+    def _base_ydl_opts(self) -> dict[str, Any]:
+        opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "no_color": True,
+            "restrictfilenames": True,
+            "nopart": True,
+            "overwrites": True,
+            "socket_timeout": 8,
+            "retries": 2,
+            "fragment_retries": 2,
+            "extractor_retries": 1,
+            "file_access_retries": 2,
+            "retry_sleep_functions": {
+                "http": _http_retry_sleep,
+                "fragment": _http_retry_sleep,
+                "extractor": _http_retry_sleep,
+                "file_access": _http_retry_sleep,
+            },
+            "concurrent_fragment_downloads": self._concurrent_fragments,
+            "buffersize": 65_536,
+            "http_headers": {
+                "User-Agent": DEFAULT_BROWSER_USER_AGENT,
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            "exec_cmd": None,
+        }
+        if self._http_chunk_size > 0:
+            opts["http_chunk_size"] = self._http_chunk_size
+        cookies_file = resolve_operator_cookies_path(
+            self._operator_cookies_path,
+            require_valid_netscape=True,
+        )
+        if cookies_file is not None:
+            opts["cookiefile"] = str(cookies_file)
+        return opts
+
+    def _extract_info_sync(self, url: str, opts: dict[str, Any]) -> dict[str, Any]:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if not isinstance(info, dict):
+                return {}
+            return info
+
+    def _download_sync(
+        self,
+        url: str,
+        opts: dict[str, Any],
+    ) -> Path:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not isinstance(info, dict):
+                raise FetchiumError(ErrorCode.PROCESSING_FAILED, "yt-dlp returned empty metadata.")
+            filename = ydl.prepare_filename(info)
+            return Path(filename)
+
+    async def discover(self, url: str, *, max_items: int = 25) -> DiscoveryResult:
+        try:
+            await validate_url(
+                url,
+                allow_non_standard_ports=self._allow_non_standard_ports,
+            )
+            norm = normalize_url(url)
+        except SSRFError as exc:
+            code = (
+                ErrorCode.INVALID_URL
+                if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
+                else ErrorCode.UNSAFE_DESTINATION
+            )
+            raise FetchiumError(code, str(exc)) from exc
+        except ValueError as exc:
+            raise FetchiumError(ErrorCode.INVALID_URL, str(exc)) from exc
+
+        t_start = time.perf_counter()
+        target_url = norm.normalized_url
+        redirect_ms = 0.0
+        if is_pin_shortlink(target_url):
+            t_redir = time.perf_counter()
+            target_url = await expand_short_url_safely(
+                target_url,
+                allow_non_standard_ports=self._allow_non_standard_ports,
+            )
+            redirect_ms = round((time.perf_counter() - t_redir) * 1000.0, 2)
+
+        opts = self._base_ydl_opts()
+        opts["http_headers"] = build_request_headers(target_url)
+        opts.update(
+            {
+                "skip_download": True,
+                "extract_flat": "in_playlist",
+                "lazy_playlist": True,
+                "playlistend": max_items,
+                "writesubtitles": False,
+                "writeautomaticsub": False,
+                "getcomments": False,
+            }
+        )
+
+        info: dict[str, Any] = {}
+        t_extract = time.perf_counter()
+        try:
+            info = await asyncio.wait_for(
+                asyncio.to_thread(self._extract_info_sync, target_url, opts),
+                timeout=self._discover_timeout,
+            )
+        except TimeoutError as exc:
+            raise FetchiumError(ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out.") from exc
+        except yt_dlp.utils.DownloadError as exc:
+            classified = _classify_ytdlp_error(exc)
+            if is_pinterest_url(target_url) and classified.code in {
+                ErrorCode.ACCESS_RESTRICTED,
+                ErrorCode.SOURCE_UNSUPPORTED,
+                ErrorCode.SOURCE_UNAVAILABLE,
+                ErrorCode.FORMAT_UNAVAILABLE,
+            }:
+                with contextlib.suppress(FetchiumError):
+                    pin_fallback = await discover_webpage_fallback(
+                        target_url,
+                        allow_non_standard_ports=self._allow_non_standard_ports,
+                    )
+                    if pin_fallback is not None:
+                        fb_extract_ms = round((time.perf_counter() - t_extract) * 1000.0, 2)
+                        return pin_fallback.model_copy(
+                            update={"redirect_ms": redirect_ms, "extract_ms": fb_extract_ms}
+                        )
+            raise classified from exc
+        extract_ms = round((time.perf_counter() - t_extract) * 1000.0, 2)
+        logger.info(
+            "ytdlp_discovery_timings",
+            redirect_ms=redirect_ms,
+            extract_ms=extract_ms,
+            discovery_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
+        )
+
+        if not info and is_pinterest_url(target_url):
+            with contextlib.suppress(FetchiumError):
+                pin_fallback = await discover_webpage_fallback(
+                    target_url,
+                    allow_non_standard_ports=self._allow_non_standard_ports,
+                )
+                if pin_fallback is not None:
+                    return pin_fallback.model_copy(
+                        update={"redirect_ms": redirect_ms, "extract_ms": extract_ms}
+                    )
+
+        if not info:
+            return DiscoveryResult(
+                provider_id=self.provider_id,
+                normalized_url=norm.normalized_url,
+                url_hash=norm.url_hash,
+                count_kind=DiscoveryCountKind.ZERO,
+                items=[],
+                total_available_count=0,
+                redirect_ms=redirect_ms,
+                extract_ms=extract_ms,
+            )
+
+        entries = info.get("entries")
+        if isinstance(entries, list):
+            capped_entries = [e for e in entries if isinstance(e, dict)][:max_items]
+            total_count = int(info.get("playlist_count") or len(entries))
+            was_truncated = total_count > len(capped_entries)
+            items = [
+                self._entry_to_media_item(entry, index=idx, fallback_url=norm.normalized_url)
+                for idx, entry in enumerate(capped_entries)
+            ]
+        else:
+            total_count = 1
+            was_truncated = False
+            items = [self._entry_to_media_item(info, index=0, fallback_url=norm.normalized_url)]
+
+        if not items:
+            count_kind = DiscoveryCountKind.ZERO
+        elif len(items) == 1:
+            count_kind = DiscoveryCountKind.SINGLE
+        else:
+            count_kind = DiscoveryCountKind.MULTIPLE
+
+        return DiscoveryResult(
+            provider_id=self.provider_id,
+            normalized_url=norm.normalized_url,
+            url_hash=norm.url_hash,
+            count_kind=count_kind,
+            items=items,
+            total_available_count=total_count,
+            was_truncated=was_truncated,
+            redirect_ms=redirect_ms,
+            extract_ms=extract_ms,
+        )
+
+    def _entry_to_media_item(
+        self,
+        entry: dict[str, Any],
+        *,
+        index: int,
+        fallback_url: str,
+    ) -> MediaItem:
+        duration_raw = entry.get("duration")
+        duration = int(duration_raw) if isinstance(duration_raw, (int, float)) else None
+        raw_formats = entry.get("formats")
+        formats = (
+            normalize_ytdlp_formats(raw_formats, duration_seconds=duration)
+            if isinstance(raw_formats, list)
+            else []
+        )
+        source_url = str(entry.get("webpage_url") or entry.get("url") or fallback_url)
+        return MediaItem(
+            item_index=index,
+            source_id=str(entry.get("id")) if entry.get("id") else None,
+            title=str(entry.get("title") or f"Media {index + 1}")[:512],
+            source_url=source_url,
+            webpage_url=str(entry.get("webpage_url") or fallback_url),
+            thumbnail_url=str(entry.get("thumbnail")) if entry.get("thumbnail") else None,
+            uploader=str(entry.get("uploader")) if entry.get("uploader") else None,
+            duration_seconds=duration,
+            is_live=bool(entry.get("is_live", False)),
+            formats=formats,
+        )
+
+    async def _try_download_direct_stream(
+        self,
+        request: ProcessingRequest,
+        workspace_dir: Path,
+        *,
+        progress_cb: ProgressCallback | None = None,
+    ) -> Path | None:
+        """Stream pre-resolved direct HTTP/HTTPS progressive media URL, skipping 2nd yt-dlp run."""
+        direct_url = request.selected_format.direct_url
+        if not direct_url or request.selected_format.needs_merge:
+            return None
+        if _is_hls_format_selector(direct_url):
+            return None
+
+        ext = request.selected_format.ext or "mp4"
+        dest_path = workspace_dir / f"direct_stream.{ext}"
+        try:
+            target = await validate_url(
+                direct_url,
+                allow_non_standard_ports=self._allow_non_standard_ports,
+            )
+            client = get_shared_http_client()
+            current_url = target.url
+            for hop in range(1, 7):
+                await verify_pinned_ip(target)
+                headers = build_request_headers(current_url)
+                async with client.stream(
+                    "GET",
+                    current_url,
+                    headers=headers,
+                    follow_redirects=False,
+                    timeout=httpx.Timeout(connect=3.0, read=15.0, write=5.0, pool=3.0),
+                ) as resp:
+                    if resp.is_redirect and "location" in resp.headers:
+                        target = await validate_redirect_hop(
+                            resp.headers["location"],
+                            current_url,
+                            hop_count=hop,
+                            max_hops=5,
+                            allow_non_standard_ports=self._allow_non_standard_ports,
+                        )
+                        current_url = target.url
+                        continue
+                    if resp.status_code >= 400:
+                        return None
+                    ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                    if "html" in ctype or ctype == "application/vnd.apple.mpegurl":
+                        return None
+                    total_raw = resp.headers.get("content-length")
+                    total_bytes = int(total_raw) if total_raw and total_raw.isdigit() else None
+                    if total_bytes is not None and total_bytes > request.max_file_size_bytes:
+                        raise FetchiumError(
+                            ErrorCode.FILE_TOO_LARGE, "Remote media exceeds max size."
+                        )
+                    written = 0
+                    with dest_path.open("wb") as handle:
+                        async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                            written += len(chunk)
+                            if written > request.max_file_size_bytes:
+                                dest_path.unlink(missing_ok=True)
+                                raise FetchiumError(
+                                    ErrorCode.FILE_TOO_LARGE,
+                                    "Streamed media exceeded maximum file size.",
+                                )
+                            handle.write(chunk)
+                            if progress_cb is not None:
+                                await progress_cb(written, total_bytes)
+                    if dest_path.exists() and dest_path.stat().st_size > 0:
+                        return dest_path
+                    return None
+        except FetchiumError as exc:
+            if exc.code == ErrorCode.FILE_TOO_LARGE:
+                raise
+            dest_path.unlink(missing_ok=True)
+            return None
+        except (SSRFError, httpx.HTTPError, ValueError, OSError):
+            dest_path.unlink(missing_ok=True)
+            return None
+        return None
+
+    async def download(
+        self,
+        request: ProcessingRequest,
+        workspace_dir: Path,
+        *,
+        progress_cb: ProgressCallback | None = None,
+    ) -> Path:
+        try:
+            await validate_url(
+                request.source_url,
+                allow_non_standard_ports=self._allow_non_standard_ports,
+            )
+        except SSRFError as exc:
+            raise FetchiumError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
+
+        fast_path = await self._try_download_direct_stream(
+            request,
+            workspace_dir,
+            progress_cb=progress_cb,
+        )
+        if fast_path is not None:
+            return fast_path
+
+        loop = asyncio.get_running_loop()
+        last_hook_emit = 0.0
+
+        def _hook(data: dict[str, Any]) -> None:
+            nonlocal last_hook_emit
+            if progress_cb is None:
+                return
+            status = data.get("status")
+            if status not in {"downloading", "finished"}:
+                return
+            now = time.monotonic()
+            if status == "downloading" and last_hook_emit > 0.0 and (now - last_hook_emit) < 0.5:
+                return
+            last_hook_emit = now
+            downloaded = int(data.get("downloaded_bytes") or 0)
+            total = data.get("total_bytes") or data.get("total_bytes_estimate")
+            total_int = int(total) if isinstance(total, (int, float)) else None
+            if status == "finished" and total_int is not None and downloaded == 0:
+                downloaded = total_int
+            cb = progress_cb
+
+            async def _emit() -> None:
+                with contextlib.suppress(Exception):
+                    await cb(downloaded, total_int)
+
+            with contextlib.suppress(RuntimeError):
+                asyncio.run_coroutine_threadsafe(_emit(), loop)
+
+        req_fmt = (
+            request.selected_format.format_id
+            if request.selected_format.is_audio_only
+            else _sanitize_video_format_selector(request.selected_format.format_id)
+        )
+        is_hls_req = _is_hls_format_selector(req_fmt)
+        opts = self._base_ydl_opts()
+        opts["http_headers"] = build_request_headers(request.source_url)
+        if is_hls_req:
+            opts.pop("http_chunk_size", None)
+        opts.update(
+            {
+                "format": req_fmt,
+                "outtmpl": str(workspace_dir / "%(id)s.%(ext)s"),
+                "max_filesize": request.max_file_size_bytes,
+                "merge_output_format": "mp4",
+                "progress_hooks": [_hook],
+            }
+        )
+        ext_dl = resolve_external_downloader(self._external_downloader)
+        if ext_dl == "aria2c" and "+" not in req_fmt and not is_hls_req:
+            opts["external_downloader"] = "aria2c"
+            opts["external_downloader_args"] = {
+                "default": [
+                    "--max-connection-per-server=8",
+                    "--split=8",
+                    "--min-split-size=1M",
+                    "--connect-timeout=15",
+                    "--timeout=30",
+                    "--summary-interval=0",
+                ]
+            }
+
+        async def _execute_attempt(attempt_opts: dict[str, Any]) -> Path:
+            candidate = await asyncio.wait_for(
+                asyncio.to_thread(self._download_sync, request.source_url, attempt_opts),
+                timeout=self._download_timeout,
+            )
+            return _resolve_nonempty_download(candidate, workspace_dir)
+
+        try:
+            downloaded_path = await _execute_attempt(opts)
+        except (TimeoutError, yt_dlp.utils.DownloadError) as exc:
+            if not is_transient_range_or_conn_error(exc):
+                if isinstance(exc, TimeoutError):
+                    raise FetchiumError(ErrorCode.JOB_TIMEOUT, "Media download timed out.") from exc
+                raise _classify_ytdlp_error(exc) from exc
+
+            logger.warning(
+                "ytdlp_range_or_conn_fallback",
+                job_id=request.job_id,
+                error=str(exc),
+                original_format=req_fmt,
+            )
+            _clean_partial_files(workspace_dir)
+
+            fallback_fmt = (
+                f"{req_fmt}/bestaudio/best"
+                if request.selected_format.is_audio_only
+                else f"{req_fmt}/best[ext=mp4]/best"
+            )
+
+            def _build_retry_opts(*, hls_ffmpeg: bool = False) -> dict[str, Any]:
+                retry_opts = self._base_ydl_opts()
+                retry_opts["http_headers"] = build_request_headers(request.source_url)
+                retry_opts.pop("http_chunk_size", None)
+                retry_opts.pop("external_downloader", None)
+                retry_opts.pop("external_downloader_args", None)
+                retry_opts.update(
+                    {
+                        "concurrent_fragment_downloads": 1,
+                        "nopart": True,
+                        "format": fallback_fmt,
+                        "outtmpl": str(workspace_dir / "%(id)s.%(ext)s"),
+                        "max_filesize": request.max_file_size_bytes,
+                        "merge_output_format": "mp4",
+                        "progress_hooks": [_hook],
+                    }
+                )
+                if hls_ffmpeg:
+                    retry_opts["hls_prefer_native"] = False
+                    retry_opts["external_downloader"] = {"m3u8": "ffmpeg"}
+                return retry_opts
+
+            try:
+                downloaded_path = await _execute_attempt(_build_retry_opts())
+            except (TimeoutError, yt_dlp.utils.DownloadError) as retry_exc:
+                if not is_transient_range_or_conn_error(retry_exc):
+                    if isinstance(retry_exc, TimeoutError):
+                        raise FetchiumError(
+                            ErrorCode.JOB_TIMEOUT, "Media download timed out."
+                        ) from retry_exc
+                    raise _classify_ytdlp_error(retry_exc) from retry_exc
+
+                logger.warning(
+                    "ytdlp_hls_ffmpeg_fallback",
+                    job_id=request.job_id,
+                    error=str(retry_exc),
+                )
+                _clean_partial_files(workspace_dir)
+                try:
+                    downloaded_path = await _execute_attempt(_build_retry_opts(hls_ffmpeg=True))
+                except TimeoutError as hls_exc:
+                    raise FetchiumError(
+                        ErrorCode.JOB_TIMEOUT, "Media download timed out."
+                    ) from hls_exc
+                except yt_dlp.utils.DownloadError as hls_exc:
+                    raise _classify_ytdlp_error(hls_exc) from hls_exc
+
+        if downloaded_path.stat().st_size > request.max_file_size_bytes:
+            raise FetchiumError(ErrorCode.FILE_TOO_LARGE, "Downloaded file exceeds max size limit.")
+
+        return downloaded_path

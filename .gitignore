@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+build/
+dist/
+*.egg-info/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+cookies.txt
+
+# Runtime & Temp Data
+/var/
+tmp/
+logs/
+*.log
+*.bak
+*.orig
+*.tmp
+
+# IDE
+.vscode/
+.idea/
+*.swp

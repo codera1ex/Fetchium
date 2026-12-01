@@ -1,0 +1,20 @@
+[
+  {
+    "provider_id": "direct_media",
+    "display_name": "Direct Media Links",
+    "tier": "generic",
+    "domains": [],
+    "capabilities": ["video", "audio", "image"],
+    "requires_browser": false,
+    "status": "verified"
+  },
+  {
+    "provider_id": "generic_html",
+    "display_name": "Generic Webpage / Browser Discovery",
+    "tier": "generic",
+    "domains": [],
+    "capabilities": ["video", "image"],
+    "requires_browser": true,
+    "status": "verified"
+  }
+]

@@ -1,0 +1,96 @@
+{
+  "version": 2,
+  "skills": {
+    "docker-build-strategies": {
+      "source": "docker/skills",
+      "commit": "19943770ff36bcc38582d7df221e9c3679072705",
+      "sourceType": "github",
+      "skillPath": "skills/docker-build-strategies/SKILL.md",
+      "computedHash": "a9cc5c3839d60ec8e7ca390292e1d4784bc69cf962413cb17364e7b5a46783e1"
+    },
+    "docker-compose-patterns": {
+      "source": "docker/skills",
+      "commit": "19943770ff36bcc38582d7df221e9c3679072705",
+      "sourceType": "github",
+      "skillPath": "skills/docker-compose-patterns/SKILL.md",
+      "computedHash": "fd752b44e789bbf42f8c0edd92df89c84871d46aee92785230e5260f866e8f99"
+    },
+    "playwright-core": {
+      "source": "testdino-hq/playwright-skill",
+      "commit": "301af1e4f068147251832e9c8c85935c1a23d46a",
+      "sourceType": "github",
+      "skillPath": "core/SKILL.md",
+      "computedHash": "17c4007a74bda7ff832bdfc267039091b46b3d0b0cdde79c4dc9fcacb94f6504"
+    },
+    "security-and-hardening": {
+      "source": "addyosmani/agent-skills",
+      "commit": "e997ac5b9a74eab332d5e9793bb38a38c8cfdd74",
+      "sourceType": "github",
+      "skillPath": "skills/security-and-hardening/SKILL.md",
+      "computedHash": "208e6266166f4a97792a391487f8df528c6a02ad70a0a86ada699836b2a70730"
+    },
+    "supabase-postgres-best-practices": {
+      "source": "supabase/agent-skills",
+      "commit": "c9be0e931b7930f7d02126d04774d904c381e7d7",
+      "sourceType": "github",
+      "skillPath": "skills/supabase-postgres-best-practices/SKILL.md",
+      "computedHash": "3eb972c2d7c818e544e35cc33ea8d7147d4d78ae08142ef40037b0fbac7a2505"
+    },
+    "systematic-debugging": {
+      "source": "obra/superpowers",
+      "commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+      "sourceType": "github",
+      "skillPath": "skills/systematic-debugging/SKILL.md",
+      "computedHash": "79ff0583175346e39431b0dc713b223edd1bd7a7ea2b6c8b78b2fb9a3fed6782"
+    },
+    "test-driven-development": {
+      "source": "obra/superpowers",
+      "commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+      "sourceType": "github",
+      "skillPath": "skills/test-driven-development/SKILL.md",
+      "computedHash": "2782702b2cf69ace085ed30d067b6f8bfd2d777ad51770fc5bdae9cb5c1b5c04"
+    },
+    "tg-bot-ops": {
+      "source": "serejaris/telegram-skills",
+      "commit": "c1784f16cbb22ea7d50a8cd3c6771d26c1e67dc4",
+      "sourceType": "github",
+      "skillPath": "skills/tg-bot-ops/SKILL.md",
+      "computedHash": "3d288f41fa2e40e8550d17d875c70de5cd1c42ec6b4e28100a5c97f0311a4ed4"
+    },
+    "tg-operator-cards": {
+      "source": "serejaris/telegram-skills",
+      "commit": "c1784f16cbb22ea7d50a8cd3c6771d26c1e67dc4",
+      "sourceType": "github",
+      "skillPath": "skills/tg-operator-cards/SKILL.md",
+      "computedHash": "28ffbd7e7ba72431ebd9bc61184b43079afee6af01823628b074fe30c74549a8"
+    },
+    "tg-rich-messages": {
+      "source": "serejaris/telegram-skills",
+      "commit": "c1784f16cbb22ea7d50a8cd3c6771d26c1e67dc4",
+      "sourceType": "github",
+      "skillPath": "skills/tg-rich-messages/SKILL.md",
+      "computedHash": "c19ea62ffdf8e9448a20b56d53e6a294e716891c53e72a4baa94c86bdf114375"
+    },
+    "tg-sticker-pack": {
+      "source": "serejaris/telegram-skills",
+      "commit": "c1784f16cbb22ea7d50a8cd3c6771d26c1e67dc4",
+      "sourceType": "github",
+      "skillPath": "skills/tg-sticker-pack/SKILL.md",
+      "computedHash": "3d09e620d33316822f7de60ca95f6578b5b3b49a57b0b61cb43cdd30a24af65e"
+    },
+    "tg-widgets": {
+      "source": "serejaris/telegram-skills",
+      "commit": "c1784f16cbb22ea7d50a8cd3c6771d26c1e67dc4",
+      "sourceType": "github",
+      "skillPath": "skills/tg-widgets/SKILL.md",
+      "computedHash": "dc17c886700b69402c20db845ebc39986ed66b0e86178a74ab0721241fec2489"
+    },
+    "verification-before-completion": {
+      "source": "obra/superpowers",
+      "commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+      "sourceType": "github",
+      "skillPath": "skills/verification-before-completion/SKILL.md",
+      "computedHash": "09b0e3a4689c1c38a3b8fc6ef57a1d4165aa33c0013d546dbde9dd348941a319"
+    }
+  }
+}

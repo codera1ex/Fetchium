@@ -1,0 +1,23 @@
+[Unit]
+Description=Fetchium Discovery Worker #%i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=RAGHU
+Group=RAGHU
+WorkingDirectory=/opt/fetchium
+EnvironmentFile=/opt/fetchium/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/fetchium/.venv/bin/python -m workers.discovery_worker
+Restart=always
+RestartSec=3
+TimeoutStopSec=25
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

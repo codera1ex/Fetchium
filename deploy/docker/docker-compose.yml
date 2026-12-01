@@ -1,0 +1,103 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: fetchium-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-fetchium}
+      POSTGRES_USER: ${POSTGRES_USER:-fetchium}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_strong_password}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fetchium} -d ${POSTGRES_DB:-fetchium}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: fetchium-redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD:-change_me_redis_password}
+      --appendonly yes
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-change_me_redis_password}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  bot:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.bot
+    container_name: fetchium-bot
+    restart: unless-stopped
+    env_file:
+      - ../../.env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker-process:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.bot
+    restart: unless-stopped
+    command: ["python", "-m", "workers.processing_worker"]
+    env_file:
+      - ../../.env
+    volumes:
+      - job_temp:/var/lib/fetchium/jobs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker-cleanup:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.bot
+    container_name: fetchium-worker-cleanup
+    restart: unless-stopped
+    command: ["python", "-m", "workers.cleanup_worker"]
+    env_file:
+      - ../../.env
+    volumes:
+      - job_temp:/var/lib/fetchium/jobs
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker-browser:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.browser
+    container_name: fetchium-worker-browser
+    restart: unless-stopped
+    env_file:
+      - ../../.env
+    shm_size: "1gb"
+    mem_limit: 1536m
+    cpus: "1.0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:
+  job_temp:

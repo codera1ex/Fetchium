@@ -1,0 +1,23 @@
+[Unit]
+Description=Fetchium Temp Workspace & Auto-Delete Cleanup Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=RAGHU
+Group=RAGHU
+WorkingDirectory=/opt/fetchium
+EnvironmentFile=/opt/fetchium/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/fetchium/.venv/bin/python -m workers.cleanup_worker
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/fetchium/jobs /dev/shm
+
+[Install]
+WantedBy=multi-user.target
