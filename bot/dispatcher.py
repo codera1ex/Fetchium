@@ -20,6 +20,7 @@ from core.config import Settings
 from core.providers.compatibility_registry import CompatibilityRegistry
 from core.queue.circuit_breaker import ProviderCircuitBreaker
 from database.repositories.admin_repo import AdminRepository
+from database.repositories.group_repo import GroupRepository
 from database.repositories.user_repo import UserRepository
 
 
@@ -31,6 +32,7 @@ def create_dispatcher(
     admin_user_ids: list[int] | None = None,
     admin_repo: AdminRepository | None = None,
     user_repo: UserRepository | None = None,
+    group_repo: GroupRepository | None = None,
     circuit_breaker: ProviderCircuitBreaker | None = None,
     compat_registry: CompatibilityRegistry | None = None,
     media_cache: TwoTierMediaCache | None = None,
@@ -52,6 +54,7 @@ def create_dispatcher(
         admin_user_ids=admin_user_ids or [],
         admin_repo=admin_repo,
         user_repo=user_repo,
+        group_repo=group_repo,
         circuit_breaker=circuit_breaker,
         compat_registry=compat_registry,
         media_cache=media_cache,

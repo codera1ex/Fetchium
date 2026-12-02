@@ -1,13 +1,24 @@
-"""/start, /help, group welcome, menu navigation, and Force-Join verification handlers."""
+"""/start, /help, group @mention welcome, menu navigation, and Force-Join handlers."""
 
 import contextlib
+import inspect
+import re
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
+from typing import Any
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.filters import IS_MEMBER, IS_NOT_MEMBER, ChatMemberUpdatedFilter, Command, CommandStart
+from aiogram.filters import (
+    IS_MEMBER,
+    IS_NOT_MEMBER,
+    BaseFilter,
+    ChatMemberUpdatedFilter,
+    Command,
+    CommandStart,
+)
 from aiogram.types import (
     CallbackQuery,
     ChatMemberUpdated,
@@ -15,30 +26,41 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
+from redis.asyncio import Redis
 
+from bot.handlers.urls import extract_http_url
 from bot.keyboards.common import (
     build_help_keyboard,
     build_limits_keyboard,
+    build_platforms_keyboard,
     build_start_keyboard,
 )
 from bot.services.force_join import ForceJoinService
 from bot.services.telegram_retry import send_with_flood_guard
-from bot.ui.messages import build_help_message, build_start_message
+from bot.ui.messages import (
+    build_help_message,
+    build_platforms_message,
+    build_start_message,
+)
 from bot.ui.stickers import send_optional_sticker
 from core.config import Settings
+from core.metrics import record_daily_activity
+from database.repositories.group_repo import GroupRepository
 from database.repositories.user_repo import UserRepository
 
 router = Router(name="start_help")
 
 _GROUP_CHAT_TYPES = frozenset({"group", "supergroup"})
 _WELCOME_BANNER_PATH = Path(__file__).resolve().parent.parent / "assets" / "welcome_banner.jpg"
+_BOT_USERNAME_CACHE: dict[int, str] = {}
 
 _LIMITS_MESSAGE = (
     "⚙️ <b>Service Limits &amp; Delivery</b>\n\n"
     "<blockquote>"
     "• <b>Bot API Fast Path:</b> up to <code>50 MB</code>\n"
     "• <b>MTProto Direct Upload:</b> <code>50 MB - 2 GB</code>\n"
-    "• <b>Formats:</b> MP4, MP3, M4A, Voice (Opus), Photos &amp; Albums"
+    "• <b>TeraBox Retention:</b> <code>1 hour</code> in chat\n"
+    "• <b>Formats:</b> MP4, MP3, M4A, Voice, Photos &amp; Files"
     "</blockquote>"
 )
 
@@ -58,81 +80,244 @@ def _resolve_admin_alert_target(settings: Settings | None) -> int | None:
     return None
 
 
+async def _resolve_bot_username(bot: Bot | None) -> str | None:
+    """Dynamically resolve the bot's @username via bot.get_me() with per-instance cache."""
+    if bot is None:
+        return None
+    raw_id = getattr(bot, "id", None)
+    bot_key = raw_id if isinstance(raw_id, int) else None
+    if bot_key is not None and bot_key in _BOT_USERNAME_CACHE:
+        return _BOT_USERNAME_CACHE[bot_key]
+
+    get_me_fn = getattr(bot, "get_me", None)
+    if not callable(get_me_fn):
+        return None
+    with contextlib.suppress(Exception):
+        me_res = get_me_fn()
+        me = await me_res if inspect.isawaitable(me_res) else me_res
+        uname = getattr(me, "username", None)
+        if isinstance(uname, str) and uname.strip():
+            clean = uname.strip().lstrip("@")
+            if bot_key is not None:
+                _BOT_USERNAME_CACHE[bot_key] = clean
+            return clean
+    return None
+
+
+def _message_mentions_bot(message: Message, bot_username: str) -> bool:
+    """Return True if a group message explicitly mentions @bot_username."""
+    clean_username = bot_username.strip().lstrip("@")
+    if not clean_username:
+        return False
+    target = f"@{clean_username.lower()}"
+
+    text = message.text or message.caption or ""
+    entities = (message.entities if message.text else message.caption_entities) or ()
+    for ent in entities:
+        if getattr(ent, "type", None) == "mention":
+            start = int(getattr(ent, "offset", 0))
+            length = int(getattr(ent, "length", 0))
+            if text[start : start + length].lower() == target:
+                return True
+
+    pattern = re.compile(rf"(?<!\w)@{re.escape(clean_username)}(?!\w)", re.IGNORECASE)
+    return pattern.search(text) is not None
+
+
+class GroupBotMentionFilter(BaseFilter):
+    """Match non-command group/supergroup messages that mention the bot without a URL."""
+
+    async def __call__(self, message: Message) -> bool:
+        chat_type = str(getattr(message.chat, "type", "")).lower()
+        if chat_type not in _GROUP_CHAT_TYPES:
+            return False
+        text = (message.text or message.caption or "").strip()
+        if not text or text.startswith("/"):
+            return False
+        if extract_http_url(text) is not None:
+            return False
+        bot_username = await _resolve_bot_username(message.bot)
+        if not bot_username:
+            return False
+        return _message_mentions_bot(message, bot_username)
+
+
+def _is_photo_permission_error(exc: TelegramBadRequest) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "not enough rights",
+            "chat_send_photos",
+            "send photos",
+            "need administrator",
+        )
+    )
+
+
 async def _send_welcome_card(
     *,
     chat_id: int,
     caption: str,
     reply_markup: InlineKeyboardMarkup,
+    fallback_caption: str | None = None,
+    fallback_reply_markup: InlineKeyboardMarkup | None = None,
     message: Message | None = None,
     bot: Bot | None = None,
 ) -> None:
-    """Send the welcome banner image with HTML caption, falling back to text if needed."""
+    """Send the welcome banner image with HTML caption, safely falling back on restrictions."""
+    if message is None and bot is None:
+        return
+
+    plain_caption = fallback_caption if fallback_caption is not None else caption
+    plain_markup = fallback_reply_markup if fallback_reply_markup is not None else reply_markup
+    has_rich_fallback = (plain_caption != caption) or (plain_markup != reply_markup)
+
+    def _photo_call(
+        target_photo: FSInputFile,
+        target_caption: str,
+        target_markup: InlineKeyboardMarkup,
+    ) -> Callable[[], Awaitable[Any]]:
+        async def _send() -> Any:
+            if message is not None:
+                return await message.answer_photo(
+                    photo=target_photo,
+                    caption=target_caption,
+                    reply_markup=target_markup,
+                )
+            assert bot is not None
+            return await bot.send_photo(
+                chat_id=chat_id,
+                photo=target_photo,
+                caption=target_caption,
+                reply_markup=target_markup,
+            )
+
+        return _send
+
+    def _text_call(
+        target_text: str,
+        target_markup: InlineKeyboardMarkup,
+    ) -> Callable[[], Awaitable[Any]]:
+        async def _send() -> Any:
+            if message is not None:
+                return await message.answer(text=target_text, reply_markup=target_markup)
+            assert bot is not None
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=target_text,
+                reply_markup=target_markup,
+            )
+
+        return _send
+
     banner_path = get_welcome_banner_path()
     if banner_path.is_file():
-        photo = FSInputFile(banner_path)
-        if message is not None:
-            try:
-                await send_with_flood_guard(
-                    lambda: message.answer_photo(
-                        photo=photo,
-                        caption=caption,
-                        reply_markup=reply_markup,
-                    ),
-                    scope="start_welcome",
-                    chat_id=chat_id,
-                    max_wait_seconds=5.0,
-                    retry_once=True,
-                    suppress_errors=(),
-                )
-                return
-            except TelegramForbiddenError:
-                return
-            except TelegramBadRequest:
-                pass
-        elif bot is not None:
-            try:
-                await send_with_flood_guard(
-                    lambda: bot.send_photo(
-                        chat_id=chat_id,
-                        photo=photo,
-                        caption=caption,
-                        reply_markup=reply_markup,
-                    ),
-                    scope="start_welcome",
-                    chat_id=chat_id,
-                    max_wait_seconds=5.0,
-                    retry_once=True,
-                    suppress_errors=(),
-                )
-                return
-            except TelegramForbiddenError:
-                return
-            except TelegramBadRequest:
-                pass
+        attempts: list[tuple[str, InlineKeyboardMarkup]] = [(caption, reply_markup)]
+        if has_rich_fallback:
+            attempts.append((plain_caption, plain_markup))
 
-    if message is not None:
-        await send_with_flood_guard(
-            lambda: message.answer(
-                text=caption,
-                reply_markup=reply_markup,
-            ),
-            scope="start_welcome",
-            chat_id=chat_id,
-            max_wait_seconds=5.0,
-            retry_once=True,
-        )
-    elif bot is not None:
-        await send_with_flood_guard(
-            lambda: bot.send_message(
+        for cur_caption, cur_markup in attempts:
+            try:
+                await send_with_flood_guard(
+                    _photo_call(FSInputFile(banner_path), cur_caption, cur_markup),
+                    scope="start_welcome",
+                    chat_id=chat_id,
+                    max_wait_seconds=5.0,
+                    retry_once=True,
+                    suppress_errors=(),
+                )
+                return
+            except TelegramForbiddenError:
+                return
+            except TelegramBadRequest as exc:
+                if _is_photo_permission_error(exc):
+                    break
+                continue
+
+    text_attempts: list[tuple[str, InlineKeyboardMarkup]] = [(caption, reply_markup)]
+    if has_rich_fallback:
+        text_attempts.append((plain_caption, plain_markup))
+
+    for idx, (cur_text, cur_markup) in enumerate(text_attempts):
+        try:
+            await send_with_flood_guard(
+                _text_call(cur_text, cur_markup),
+                scope="start_welcome",
                 chat_id=chat_id,
-                text=caption,
-                reply_markup=reply_markup,
-            ),
-            scope="start_welcome",
-            chat_id=chat_id,
-            max_wait_seconds=5.0,
-            retry_once=True,
-        )
+                max_wait_seconds=5.0,
+                retry_once=True,
+                suppress_errors=() if idx == 0 and has_rich_fallback else (TelegramBadRequest,),
+            )
+            return
+        except TelegramBadRequest:
+            continue
+
+
+async def _track_welcome_interaction(
+    *,
+    user_id: int | None,
+    username: str | None,
+    chat_id: int,
+    chat_type: str,
+    chat_title: str | None,
+    chat_username: str | None,
+    user_repo: UserRepository | None,
+    group_repo: GroupRepository | None,
+    redis_client: Redis | None,
+) -> None:
+    is_group = chat_type in _GROUP_CHAT_TYPES
+    if user_id is not None and user_repo is not None:
+        with contextlib.suppress(Exception):
+            await user_repo.upsert_user(user_id, username=username)
+    if is_group and group_repo is not None:
+        with contextlib.suppress(Exception):
+            await group_repo.upsert_group(
+                chat_id,
+                title=chat_title,
+                chat_type=chat_type,
+                username=chat_username,
+                is_active=True,
+                increment_interaction=True,
+            )
+    await record_daily_activity(
+        redis_client,
+        user_id=user_id,
+        chat_id=chat_id,
+        is_group=is_group,
+    )
+
+
+async def _dispatch_welcome_response(
+    *,
+    chat_id: int,
+    greeting_name: str | None,
+    is_group: bool,
+    message: Message | None = None,
+    bot: Bot | None = None,
+) -> None:
+    bot_username = await _resolve_bot_username(bot)
+    rich_caption = build_start_message(greeting_name, use_custom_emojis=True)
+    plain_caption = build_start_message(greeting_name, use_custom_emojis=False)
+    rich_kb = build_start_keyboard(
+        bot_username=bot_username,
+        include_add_to_group=not is_group,
+        use_custom_emojis=True,
+    )
+    plain_kb = build_start_keyboard(
+        bot_username=bot_username,
+        include_add_to_group=not is_group,
+        use_custom_emojis=False,
+    )
+    await _send_welcome_card(
+        chat_id=chat_id,
+        caption=rich_caption,
+        reply_markup=rich_kb,
+        fallback_caption=plain_caption,
+        fallback_reply_markup=plain_kb,
+        message=message,
+        bot=bot,
+    )
 
 
 @router.message(CommandStart())
@@ -140,17 +325,27 @@ async def handle_start(
     message: Message,
     settings: Settings | None = None,
     user_repo: UserRepository | None = None,
+    group_repo: GroupRepository | None = None,
+    redis_client: Redis | None = None,
 ) -> None:
-    """Handle /start in DMs or groups, register user, and send banner with caption."""
+    """Handle /start in DMs or groups, register user/group, and send banner with caption."""
     user = message.from_user
     first_name = user.first_name if user else None
     username = user.username if user else None
     chat_type = str(getattr(message.chat, "type", "")).lower()
     is_group = chat_type in _GROUP_CHAT_TYPES
 
-    if user is not None and user_repo is not None:
-        with contextlib.suppress(Exception):
-            await user_repo.upsert_user(user.id, username=username)
+    await _track_welcome_interaction(
+        user_id=user.id if user is not None else None,
+        username=username,
+        chat_id=message.chat.id,
+        chat_type=chat_type,
+        chat_title=getattr(message.chat, "title", None),
+        chat_username=getattr(message.chat, "username", None),
+        user_repo=user_repo,
+        group_repo=group_repo,
+        redis_client=redis_client,
+    )
 
     alert_chat_id = _resolve_admin_alert_target(settings)
     if user is not None and alert_chat_id is not None and message.bot is not None:
@@ -179,21 +374,70 @@ async def handle_start(
         )
 
     greeting_name = first_name or getattr(message.chat, "title", None)
-    await _send_welcome_card(
+    await _dispatch_welcome_response(
         chat_id=message.chat.id,
-        caption=build_start_message(greeting_name),
-        reply_markup=build_start_keyboard(),
+        greeting_name=greeting_name,
+        is_group=is_group,
+        message=message,
+        bot=message.bot,
+    )
+
+
+@router.message(GroupBotMentionFilter())
+async def handle_group_mention(
+    message: Message,
+    user_repo: UserRepository | None = None,
+    group_repo: GroupRepository | None = None,
+    redis_client: Redis | None = None,
+) -> None:
+    """Activate and send the /start welcome card when @BotUsername is mentioned in a group."""
+    chat_type = str(getattr(message.chat, "type", "")).lower()
+    if chat_type not in _GROUP_CHAT_TYPES:
+        return
+    user = message.from_user
+    await _track_welcome_interaction(
+        user_id=user.id if user is not None else None,
+        username=user.username if user is not None else None,
+        chat_id=message.chat.id,
+        chat_type=chat_type,
+        chat_title=getattr(message.chat, "title", None),
+        chat_username=getattr(message.chat, "username", None),
+        user_repo=user_repo,
+        group_repo=group_repo,
+        redis_client=redis_client,
+    )
+    greeting_name = (user.first_name if user else None) or getattr(message.chat, "title", None)
+    await _dispatch_welcome_response(
+        chat_id=message.chat.id,
+        greeting_name=greeting_name,
+        is_group=True,
         message=message,
         bot=message.bot,
     )
 
 
 @router.my_chat_member(ChatMemberUpdatedFilter(member_status_changed=IS_NOT_MEMBER >> IS_MEMBER))
-async def handle_bot_added_to_group(event: ChatMemberUpdated) -> None:
-    """Send the Media Saveo welcome banner when the bot is added to a group."""
+async def handle_bot_added_to_group(
+    event: ChatMemberUpdated,
+    group_repo: GroupRepository | None = None,
+    redis_client: Redis | None = None,
+) -> None:
+    """Send the Media Saveo welcome banner and record group membership when added."""
     chat_type = str(getattr(event.chat, "type", "")).lower()
     if chat_type not in _GROUP_CHAT_TYPES:
         return
+
+    if group_repo is not None:
+        with contextlib.suppress(Exception):
+            await group_repo.upsert_group(
+                event.chat.id,
+                title=getattr(event.chat, "title", None),
+                chat_type=chat_type,
+                username=getattr(event.chat, "username", None),
+                is_active=True,
+            )
+    await record_daily_activity(redis_client, chat_id=event.chat.id, is_group=True)
+
     bot = event.bot
     if bot is None:
         return
@@ -201,21 +445,41 @@ async def handle_bot_added_to_group(event: ChatMemberUpdated) -> None:
     target_name = getattr(event.chat, "title", None) or (
         event.from_user.first_name if event.from_user else None
     )
-    await _send_welcome_card(
+    await _dispatch_welcome_response(
         chat_id=event.chat.id,
-        caption=build_start_message(target_name),
-        reply_markup=build_start_keyboard(),
+        greeting_name=target_name,
+        is_group=True,
         bot=bot,
     )
+
+
+@router.my_chat_member(ChatMemberUpdatedFilter(member_status_changed=IS_MEMBER >> IS_NOT_MEMBER))
+async def handle_bot_removed_from_group(
+    event: ChatMemberUpdated,
+    group_repo: GroupRepository | None = None,
+) -> None:
+    """Mark a group inactive when the bot leaves or is removed."""
+    chat_type = str(getattr(event.chat, "type", "")).lower()
+    if chat_type not in _GROUP_CHAT_TYPES:
+        return
+    if group_repo is not None:
+        with contextlib.suppress(Exception):
+            await group_repo.mark_group_removed(event.chat.id)
 
 
 @router.message(Command("help"))
 async def handle_help(message: Message) -> None:
     """Handle /help command with usage instructions."""
-    await message.answer(
-        text=build_help_message(),
-        reply_markup=build_help_keyboard(),
-    )
+    try:
+        await message.answer(
+            text=build_help_message(),
+            reply_markup=build_help_keyboard(use_custom_emojis=True),
+        )
+    except TelegramBadRequest:
+        await message.answer(
+            text=build_help_message(),
+            reply_markup=build_help_keyboard(use_custom_emojis=False),
+        )
 
 
 @router.callback_query(F.data == "fj:verify")
@@ -248,35 +512,57 @@ async def handle_force_join_verify(
         first_name = callback.from_user.first_name
         with contextlib.suppress(TelegramBadRequest, TelegramRetryAfter):
             await callback.message.edit_text(
-                text=build_start_message(first_name),
-                reply_markup=build_start_keyboard(),
+                text=build_start_message(first_name, use_custom_emojis=False),
+                reply_markup=build_start_keyboard(use_custom_emojis=False),
             )
     with contextlib.suppress(TelegramBadRequest, TelegramRetryAfter):
         await callback.answer("Verified! Welcome.")
 
 
-@router.callback_query(F.data.in_({"menu:start", "menu:help", "menu:limits"}))
+@router.callback_query(F.data.in_({"menu:start", "menu:help", "menu:limits", "menu:platforms"}))
 async def handle_menu_callback(callback: CallbackQuery) -> None:
-    """Handle symmetrical navigation callbacks between start, help, and limits."""
+    """Handle symmetrical navigation callbacks between start, help, limits, and platforms."""
     if not isinstance(callback.message, Message):
         await callback.answer("Menu is no longer available.", show_alert=False)
         return
 
     action = callback.data
-    if action == "menu:help":
-        text = build_help_message()
-        markup = build_help_keyboard()
-    elif action == "menu:limits":
-        text = _LIMITS_MESSAGE
-        markup = build_limits_keyboard()
-    else:
-        first_name = callback.from_user.first_name if callback.from_user else None
-        text = build_start_message(first_name)
-        markup = build_start_keyboard()
+    bot_username = await _resolve_bot_username(callback.bot)
+    chat_obj = getattr(callback.message, "chat", None)
+    chat_type = str(getattr(chat_obj, "type", "")).lower()
+    is_group = chat_type in _GROUP_CHAT_TYPES
 
-    with contextlib.suppress(TelegramBadRequest):
-        if getattr(callback.message, "photo", None):
-            await callback.message.edit_caption(caption=text, reply_markup=markup)
-        else:
-            await callback.message.edit_text(text=text, reply_markup=markup)
+    def _view(use_custom: bool) -> tuple[str, InlineKeyboardMarkup]:
+        if action == "menu:help":
+            return build_help_message(), build_help_keyboard(use_custom_emojis=use_custom)
+        if action == "menu:limits":
+            return _LIMITS_MESSAGE, build_limits_keyboard(use_custom_emojis=use_custom)
+        if action == "menu:platforms":
+            return (
+                build_platforms_message(use_custom_emojis=use_custom),
+                build_platforms_keyboard(use_custom_emojis=use_custom),
+            )
+        first_name = callback.from_user.first_name if callback.from_user else None
+        return (
+            build_start_message(first_name, use_custom_emojis=use_custom),
+            build_start_keyboard(
+                bot_username=bot_username,
+                include_add_to_group=not is_group,
+                use_custom_emojis=use_custom,
+            ),
+        )
+
+    is_photo = bool(getattr(callback.message, "photo", None))
+    for use_custom in (True, False):
+        text, markup = _view(use_custom)
+        try:
+            if is_photo:
+                await callback.message.edit_caption(caption=text, reply_markup=markup)
+            else:
+                await callback.message.edit_text(text=text, reply_markup=markup)
+            break
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower() or not use_custom:
+                break
+            continue
     await callback.answer()

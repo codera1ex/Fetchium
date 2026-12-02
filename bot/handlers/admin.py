@@ -1,10 +1,11 @@
-"""Owner-only Telegram Admin Control Center (ADM-01..ADM-05, tg-operator-cards)."""
+"""Owner-only Telegram Admin Control Center (ADM-01..05, telemetry, RBAC hardening)."""
 
 import asyncio
 import contextlib
 import inspect
 import secrets
 from html import escape
+from typing import Any
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
@@ -12,52 +13,112 @@ from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from redis.asyncio import Redis
 
-from bot.middlewares.auth_admin import AdminOnlyFilter
+from bot.middlewares.auth_admin import AdminOnlyFilter, is_admin_user
 from bot.middlewares.maintenance import is_bot_paused, set_bot_paused
+from bot.services.system_telemetry import (
+    ProxyHealthSnapshot,
+    SystemTelemetrySnapshot,
+    collect_system_telemetry,
+)
 from core.config import Settings
+from core.logging import get_logger
 from core.providers.compatibility_registry import CompatibilityRegistry, ProviderStatus
 from core.queue.circuit_breaker import ProviderCircuitBreaker
 from core.security.cookies import validate_netscape_cookies_file
 from database.repositories.admin_repo import AdminRepository
 from database.repositories.user_repo import UserRepository
 
+logger = get_logger("bot.admin")
+
 router = Router(name="admin")
-router.message.filter(AdminOnlyFilter())
-router.callback_query.filter(AdminOnlyFilter())
+privileged_router = Router(name="admin_privileged")
+privileged_router.message.filter(AdminOnlyFilter())
+privileged_router.callback_query.filter(AdminOnlyFilter())
+
+unauthorized_router = Router(name="admin_unauthorized")
+
+_ADMIN_COMMAND_NAMES = (
+    "admin",
+    "stats",
+    "broadcast",
+    "jobs",
+    "limits",
+    "pause",
+    "resume",
+    "provider_status",
+    "disable_provider",
+    "enable_provider",
+    "cookies_status",
+)
 
 # In-memory fallback for pending broadcast drafts when Redis is unavailable (e.g., unit tests).
 _PENDING_BROADCASTS: dict[str, tuple[int, str]] = {}
 
 
+def _format_uptime(seconds: float | None) -> str:
+    if seconds is None:
+        return "n/a"
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86_400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours}h {mins}m"
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
+
+
+def _format_proxy_badge(snap: ProxyHealthSnapshot) -> str:
+    if not snap.configured:
+        return "<code>Direct</code>"
+    if snap.healthy:
+        ms_str = f" ({snap.latency_ms}ms)" if snap.latency_ms is not None else ""
+        return f"✅ <code>{escape(snap.endpoint_label)}</code>{ms_str}"
+    return f"🔴 <code>{escape(snap.endpoint_label)}</code> ({escape(snap.detail)})"
+
+
 def _admin_menu_keyboard(paused: bool) -> InlineKeyboardMarkup:
-    toggle_label = "Resume Intake" if paused else "Pause Intake"
+    toggle_label = "▶️ Resume Intake" if paused else "⏸ Pause Intake"
     toggle_cb = "adm:resume" if paused else "adm:pause"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Refresh Stats", callback_data="adm:stats"),
+                InlineKeyboardButton(text="🔄 Refresh", callback_data="adm:stats"),
                 InlineKeyboardButton(text=toggle_label, callback_data=toggle_cb),
             ],
             [
-                InlineKeyboardButton(text="Providers", callback_data="adm:providers"),
-                InlineKeyboardButton(text="Cookies Health", callback_data="adm:cookies"),
+                InlineKeyboardButton(text="🩺 System Health", callback_data="adm:health"),
+                InlineKeyboardButton(text="🏘 Groups & DAU", callback_data="adm:groups"),
+            ],
+            [
+                InlineKeyboardButton(text="🌐 Providers", callback_data="adm:providers"),
+                InlineKeyboardButton(text="🍪 Cookies Health", callback_data="adm:cookies"),
             ],
         ]
     )
 
 
-async def _render_stats_card(
+async def _gather_merged_stats(
     admin_repo: AdminRepository | None,
-    redis_client: Redis | None,
-    compat_registry: CompatibilityRegistry | None,
-) -> str:
-    paused = await is_bot_paused(redis_client)
-    state_label = "PAUSED" if paused else "ACTIVE"
-    stats = (
-        await admin_repo.get_stats_24h()
+    *,
+    bot: Bot | None = None,
+    redis_client: Redis | None = None,
+    settings: Settings | None = None,
+    bot_started_at: float | None = None,
+) -> tuple[dict[str, int], SystemTelemetrySnapshot]:
+    stats: dict[str, int] = (
+        dict(await admin_repo.get_stats_24h())
         if admin_repo is not None
         else {
             "total_users": 0,
+            "dau_24h": 0,
+            "total_groups": 0,
+            "daily_active_groups": 0,
+            "group_downloads_total": 0,
+            "group_interactions_total": 0,
             "total_jobs_24h": 0,
             "completed_jobs_24h": 0,
             "cache_hits_24h": 0,
@@ -66,36 +127,256 @@ async def _render_stats_card(
             "cached_entries": 0,
         }
     )
+    telemetry = await collect_system_telemetry(
+        bot=bot,
+        redis_client=redis_client,
+        settings=settings,
+        bot_started_at=bot_started_at,
+    )
+    daily = telemetry.daily_metrics
+    stats["dau_24h"] = max(stats.get("dau_24h", 0), int(daily.get("dau") or 0))
+    stats["daily_active_groups"] = max(
+        stats.get("daily_active_groups", 0),
+        int(daily.get("daily_active_groups") or 0),
+    )
+    daily_ok = int(daily.get("downloads_ok") or 0)
+    daily_fail = int(daily.get("downloads_fail") or 0)
+    stats["completed_jobs_24h"] = max(stats.get("completed_jobs_24h", 0), daily_ok)
+    stats["failed_jobs_24h"] = max(stats.get("failed_jobs_24h", 0), daily_fail)
+    stats["cache_hits_24h"] = max(stats.get("cache_hits_24h", 0), int(daily.get("cache_hits") or 0))
+    stats["total_jobs_24h"] = max(
+        stats.get("total_jobs_24h", 0),
+        stats["completed_jobs_24h"] + stats["failed_jobs_24h"],
+    )
+    stats["group_downloads_today"] = int(daily.get("group_downloads") or 0)
+    stats["group_downloads_total"] = max(
+        stats.get("group_downloads_total", 0),
+        stats["group_downloads_today"],
+    )
+    return stats, telemetry
+
+
+async def _render_stats_card(
+    admin_repo: AdminRepository | None,
+    redis_client: Redis | None,
+    compat_registry: CompatibilityRegistry | None,
+    *,
+    bot: Bot | None = None,
+    settings: Settings | None = None,
+    bot_started_at: float | None = None,
+) -> str:
+    paused = await is_bot_paused(redis_client)
+    state_label = "PAUSED" if paused else "ACTIVE"
+    stats, telemetry = await _gather_merged_stats(
+        admin_repo,
+        bot=bot,
+        redis_client=redis_client,
+        settings=settings,
+        bot_started_at=bot_started_at,
+    )
     reg_count = len(compat_registry.entries) if compat_registry is not None else 0
+
+    done = stats.get("completed_jobs_24h", 0)
+    failed = stats.get("failed_jobs_24h", 0)
+    finished = done + failed
+    success_rate = f"{(done / finished * 100.0):.1f}%" if finished > 0 else "n/a"
+
+    ping_str = f"{telemetry.bot_ping_ms}ms" if telemetry.bot_ping_ms is not None else "n/a"
+    redis_str = f"{telemetry.redis_ping_ms}ms" if telemetry.redis_ping_ms is not None else "n/a"
+    speed_raw = telemetry.daily_metrics.get("recent_speed_mbps")
+    speed_str = f"{speed_raw:.1f} Mbps" if isinstance(speed_raw, (int, float)) else "idle"
+
+    if telemetry.disk is not None:
+        disk_str = (
+            f"{telemetry.disk.free_gb:.1f} GB free "
+            f"({telemetry.disk.used_pct:.0f}% used · tmp {telemetry.disk.temp_used_mb:.1f} MB)"
+        )
+    else:
+        disk_str = "n/a"
+
     lines = [
-        f"📊 <b>Media Saveo Control Center</b> · <code>{state_label}</code>",
-        f"👥 Users: <b>{stats.get('total_users', 0)}</b> · Registry: <b>{reg_count}</b>",
-        f"🧾 Jobs (24h): <b>{stats['total_jobs_24h']}</b> · "
-        f"Done: <b>{stats.get('completed_jobs_24h', 0)}</b> · "
-        f"Failed: <b>{stats['failed_jobs_24h']}</b>",
-        f"⚡ Cache hits (24h): <b>{stats['cache_hits_24h']}</b> · "
-        f"Stored: <b>{stats['cached_entries']}</b>",
-        f"⚙️ Active jobs: <b>{stats['active_jobs']}</b>",
+        f"🛡 <b>Media Saveo Control Center</b> · <code>{state_label}</code>",
+        f"⏱ Uptime: <code>{_format_uptime(telemetry.uptime_seconds)}</code> · "
+        f"Ping: <code>{ping_str}</code> · Redis: <code>{redis_str}</code>",
+        "",
+        "<b>Audience &amp; Groups</b>",
+        "<blockquote>"
+        f"• Users: <b>{stats.get('total_users', 0)}</b> · "
+        f"DAU (24h): <b>{stats.get('dau_24h', 0)}</b>\n"
+        f"• Groups: <b>{stats.get('total_groups', 0)}</b> · "
+        f"Active (24h): <b>{stats.get('daily_active_groups', 0)}</b>\n"
+        f"• Group Downloads: <b>{stats.get('group_downloads_total', 0)}</b> "
+        f"(Today: <b>{stats.get('group_downloads_today', 0)}</b>)"
+        "</blockquote>",
+        "",
+        "<b>Daily Downloads &amp; Pipeline</b>",
+        "<blockquote>"
+        f"• Jobs (24h): <b>{stats['total_jobs_24h']}</b> · "
+        f"Done: <b>{done}</b> · Failed: <b>{failed}</b> (<code>{success_rate}</code>)\n"
+        f"• Cache Hits: <b>{stats['cache_hits_24h']}</b> · "
+        f"Active: <b>{stats['active_jobs']}</b> · "
+        f"Registry: <b>{reg_count}</b>"
+        "</blockquote>",
+        "",
+        "<b>Live System &amp; Proxies</b>",
+        "<blockquote>"
+        f"• Speed: <code>{speed_str}</code>\n"
+        f"• Disk: <code>{escape(disk_str)}</code>\n"
+        f"• YT Proxy: {_format_proxy_badge(telemetry.youtube_proxy)}\n"
+        f"• TeraBox Proxy: {_format_proxy_badge(telemetry.terabox_proxy)}"
+        "</blockquote>",
     ]
     if admin_repo is not None:
         maybe_errors = admin_repo.list_recent_errors(limit=3)
         recent_errors = await maybe_errors if inspect.isawaitable(maybe_errors) else []
         if recent_errors:
             err_codes = ", ".join(escape(e.error_code or "FAILED") for e in recent_errors)
-            lines.append(f"⚠️ Recent errors: <code>{err_codes}</code>")
+            lines.append(f"\n⚠️ Recent errors: <code>{err_codes}</code>")
     return "\n".join(lines)
 
 
-@router.message(Command("admin", "stats"))
+async def _render_health_card(
+    *,
+    bot: Bot | None,
+    redis_client: Redis | None,
+    settings: Settings | None,
+    bot_started_at: float | None,
+) -> str:
+    telemetry = await collect_system_telemetry(
+        bot=bot,
+        redis_client=redis_client,
+        settings=settings,
+        bot_started_at=bot_started_at,
+    )
+    cookies_health = validate_netscape_cookies_file(
+        settings.operator_cookies_path if settings else None
+    )
+    has_tb_cookie = bool(settings and settings.operator_terabox_cookie)
+    has_po_token = bool(settings and settings.operator_po_token)
+    ping_str = f"{telemetry.bot_ping_ms} ms" if telemetry.bot_ping_ms is not None else "n/a"
+    redis_str = f"{telemetry.redis_ping_ms} ms" if telemetry.redis_ping_ms is not None else "n/a"
+    speed_raw = telemetry.daily_metrics.get("recent_speed_mbps")
+    speed_str = (
+        f"{speed_raw:.2f} Mbps" if isinstance(speed_raw, (int, float)) else "No recent sample"
+    )
+
+    disk = telemetry.disk
+    disk_lines = (
+        f"• Disk Used: <code>{disk.used_gb:.2f} / {disk.total_gb:.2f} GB</code> "
+        f"({disk.used_pct:.1f}%)\n"
+        f"• Disk Free: <code>{disk.free_gb:.2f} GB</code>\n"
+        f"• Temp Workspaces: <code>{disk.temp_used_mb:.2f} MB</code>"
+        if disk is not None
+        else "• Disk Telemetry: <code>unavailable</code>"
+    )
+
+    return (
+        "🩺 <b>System &amp; Network Health</b>\n\n"
+        "<blockquote>"
+        f"• Bot API Ping: <code>{ping_str}</code>\n"
+        f"• Redis Ping: <code>{redis_str}</code>\n"
+        f"• Uptime: <code>{_format_uptime(telemetry.uptime_seconds)}</code>\n"
+        f"• Recent Download Speed: <code>{speed_str}</code>\n"
+        f"{disk_lines}"
+        "</blockquote>\n\n"
+        "<b>Proxies &amp; Credentials (Redacted)</b>\n"
+        "<blockquote>"
+        f"• YouTube Proxy: {_format_proxy_badge(telemetry.youtube_proxy)}\n"
+        f"• TeraBox Proxy: {_format_proxy_badge(telemetry.terabox_proxy)}\n"
+        f"• YT Cookies: <code>{escape(cookies_health.status.upper())}</code> · "
+        f"PO Token: <b>{'Set' if has_po_token else 'No'}</b>\n"
+        f"• TeraBox Cookie: <b>{'Configured' if has_tb_cookie else 'Unset'}</b>"
+        "</blockquote>"
+    )
+
+
+async def _render_groups_card(
+    admin_repo: AdminRepository | None,
+    *,
+    redis_client: Redis | None,
+    settings: Settings | None,
+    bot_started_at: float | None,
+) -> str:
+    stats, _ = await _gather_merged_stats(
+        admin_repo,
+        redis_client=redis_client,
+        settings=settings,
+        bot_started_at=bot_started_at,
+    )
+    lines = [
+        "🏘 <b>Group &amp; Audience Analytics</b>\n",
+        "<blockquote>"
+        f"• Total Active Groups: <b>{stats.get('total_groups', 0)}</b>\n"
+        f"• Daily Active Groups (24h): <b>{stats.get('daily_active_groups', 0)}</b>\n"
+        f"• Group Interactions: <b>{stats.get('group_interactions_total', 0)}</b>\n"
+        f"• Group Downloads (Total): <b>{stats.get('group_downloads_total', 0)}</b>\n"
+        f"• Group Downloads (Today): <b>{stats.get('group_downloads_today', 0)}</b>\n"
+        f"• Total Users: <b>{stats.get('total_users', 0)}</b> · "
+        f"DAU (24h): <b>{stats.get('dau_24h', 0)}</b>"
+        "</blockquote>",
+    ]
+    if admin_repo is not None:
+        list_groups_fn = getattr(admin_repo, "list_top_groups", None)
+        if callable(list_groups_fn):
+            res = list_groups_fn(limit=5)
+            top_groups = await res if inspect.isawaitable(res) else []
+            if top_groups:
+                lines.append("\n<b>Top Active Groups</b>\n<blockquote>")
+                for grp in top_groups:
+                    title = escape(
+                        str(getattr(grp, "title", None) or getattr(grp, "telegram_chat_id", ""))
+                    )
+                    dls = int(getattr(grp, "total_downloads", 0) or 0)
+                    hits = int(getattr(grp, "total_interactions", 0) or 0)
+                    lines.append(
+                        f"• <b>{title[:36]}</b> — <code>{dls}</code> dl / <code>{hits}</code> uses"
+                    )
+                lines.append("</blockquote>")
+    return "\n".join(lines)
+
+
+def _render_providers_card(
+    compat_registry: CompatibilityRegistry | None,
+    circuit_breaker: ProviderCircuitBreaker | None,
+) -> str:
+    reg_total = len(compat_registry.entries) if compat_registry is not None else 0
+    snap = circuit_breaker.snapshot() if circuit_breaker is not None else {}
+    lines = [f"🌐 <b>Provider Health</b> · <b>{reg_total}</b> registered"]
+    if not snap:
+        lines.append("✅ All providers <b>CLOSED</b> (0 tripped)")
+    else:
+        for pid, info in list(snap.items())[:10]:
+            state = escape(str(info["state"]).upper())
+            fails = info["failures"]
+            lines.append(f"• <code>{escape(pid)}</code> · <b>{state}</b> (failures: {fails})")
+    return "\n".join(lines)
+
+
+@privileged_router.message(Command("admin", "stats"))
 async def handle_admin_stats(
     message: Message,
     admin_repo: AdminRepository | None = None,
     redis_client: Redis | None = None,
     compat_registry: CompatibilityRegistry | None = None,
+    settings: Settings | None = None,
+    bot_started_at: float | None = None,
+    admin_user_ids: list[int] | None = None,
 ) -> None:
     """Display operator stats card and control buttons."""
+    uid = message.from_user.id if message.from_user else None
+    if admin_user_ids is not None and not is_admin_user(uid, admin_user_ids):
+        logger.warning("unauthorized_admin_attempt", user_id=uid, command="/stats")
+        return
+
     paused = await is_bot_paused(redis_client)
-    card = await _render_stats_card(admin_repo, redis_client, compat_registry)
+    card = await _render_stats_card(
+        admin_repo,
+        redis_client,
+        compat_registry,
+        bot=getattr(message, "bot", None),
+        settings=settings,
+        bot_started_at=bot_started_at,
+    )
     if admin_repo is not None and message.from_user is not None:
         await admin_repo.record_audit_log(
             admin_user_id=message.from_user.id,
@@ -104,13 +385,19 @@ async def handle_admin_stats(
     await message.answer(card, reply_markup=_admin_menu_keyboard(paused))
 
 
-@router.message(Command("broadcast"))
+@privileged_router.message(Command("broadcast"))
 async def handle_admin_broadcast(
     message: Message,
     user_repo: UserRepository | None = None,
     redis_client: Redis | None = None,
+    admin_user_ids: list[int] | None = None,
 ) -> None:
     """Stage a safe admin broadcast requiring explicit confirmation before sending."""
+    uid = message.from_user.id if message.from_user else None
+    if admin_user_ids is not None and not is_admin_user(uid, admin_user_ids):
+        logger.warning("unauthorized_admin_attempt", user_id=uid, command="/broadcast")
+        return
+
     raw = (message.text or "").strip()
     parts = raw.split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
@@ -188,7 +475,7 @@ async def execute_throttled_broadcast(
     return sent, blocked_skipped, failed
 
 
-@router.message(Command("jobs"))
+@privileged_router.message(Command("jobs"))
 async def handle_admin_jobs(
     message: Message,
     admin_repo: AdminRepository | None = None,
@@ -210,7 +497,7 @@ async def handle_admin_jobs(
     await message.answer("\n".join(lines))
 
 
-@router.message(Command("limits"))
+@privileged_router.message(Command("limits"))
 async def handle_admin_limits(message: Message, settings: Settings | None = None) -> None:
     """Show configured concurrency and size limits."""
     if settings is None:
@@ -225,7 +512,7 @@ async def handle_admin_limits(message: Message, settings: Settings | None = None
     )
 
 
-@router.message(Command("pause"))
+@privileged_router.message(Command("pause"))
 async def handle_admin_pause(
     message: Message,
     redis_client: Redis | None = None,
@@ -239,7 +526,7 @@ async def handle_admin_pause(
     await message.answer(f"⏸ <b>Intake Paused</b>\n🛑 <b>PAUSED</b> · Admin <code>{uid}</code>")
 
 
-@router.message(Command("resume"))
+@privileged_router.message(Command("resume"))
 async def handle_admin_resume(
     message: Message,
     redis_client: Redis | None = None,
@@ -253,27 +540,17 @@ async def handle_admin_resume(
     await message.answer(f"▶️ <b>Intake Resumed</b>\n✅ <b>ACTIVE</b> · Admin <code>{uid}</code>")
 
 
-@router.message(Command("provider_status"))
+@privileged_router.message(Command("provider_status"))
 async def handle_provider_status(
     message: Message,
     circuit_breaker: ProviderCircuitBreaker | None = None,
     compat_registry: CompatibilityRegistry | None = None,
 ) -> None:
     """Inspect circuit-breaker states and registry size."""
-    reg_total = len(compat_registry.entries) if compat_registry is not None else 0
-    snap = circuit_breaker.snapshot() if circuit_breaker is not None else {}
-    lines = [f"🌐 <b>Provider Health</b> · <b>{reg_total}</b> registered"]
-    if not snap:
-        lines.append("✅ All providers <b>CLOSED</b> (0 tripped)")
-    else:
-        for pid, info in list(snap.items())[:10]:
-            state = escape(str(info["state"]).upper())
-            fails = info["failures"]
-            lines.append(f"• <code>{escape(pid)}</code> · <b>{state}</b> (failures: {fails})")
-    await message.answer("\n".join(lines))
+    await message.answer(_render_providers_card(compat_registry, circuit_breaker))
 
 
-@router.message(Command("disable_provider", "enable_provider"))
+@privileged_router.message(Command("disable_provider", "enable_provider"))
 async def handle_toggle_provider(
     message: Message,
     compat_registry: CompatibilityRegistry | None = None,
@@ -319,7 +596,7 @@ async def handle_toggle_provider(
     )
 
 
-@router.message(Command("cookies_status"))
+@privileged_router.message(Command("cookies_status"))
 async def handle_cookies_status(
     message: Message,
     settings: Settings | None = None,
@@ -340,22 +617,34 @@ async def handle_cookies_status(
     )
 
 
-@router.callback_query(F.data.startswith("adm:"))
+@privileged_router.callback_query(F.data.startswith("adm:"))
 async def handle_admin_callback(
     callback: CallbackQuery,
     admin_repo: AdminRepository | None = None,
     user_repo: UserRepository | None = None,
     redis_client: Redis | None = None,
     compat_registry: CompatibilityRegistry | None = None,
+    circuit_breaker: ProviderCircuitBreaker | None = None,
     settings: Settings | None = None,
+    bot_started_at: float | None = None,
+    admin_user_ids: list[int] | None = None,
 ) -> None:
     """Handle inline admin control card and broadcast confirmation actions."""
+    uid = callback.from_user.id if callback.from_user else 0
+    if admin_user_ids is not None and not is_admin_user(uid, admin_user_ids):
+        logger.warning(
+            "unauthorized_admin_attempt",
+            user_id=uid,
+            callback_data=callback.data,
+        )
+        await callback.answer("⛔ Admin access required.", show_alert=True)
+        return
+
     if not isinstance(callback.message, Message):
         await callback.answer()
         return
 
     action = (callback.data or "").split(":", 1)[1]
-    uid = callback.from_user.id
 
     if action.startswith("bc_no:"):
         tok = action.split(":", 1)[1]
@@ -426,12 +715,17 @@ async def handle_admin_callback(
         await callback.answer("Broadcast finished")
         return
 
+    paused = await is_bot_paused(redis_client)
+    bot_ref: Any = getattr(callback, "bot", None)
+
     if action == "pause":
         await set_bot_paused(redis_client, True)
+        paused = True
         if admin_repo is not None:
             await admin_repo.record_audit_log(admin_user_id=uid, command="cb:pause")
     elif action == "resume":
         await set_bot_paused(redis_client, False)
+        paused = False
         if admin_repo is not None:
             await admin_repo.record_audit_log(admin_user_id=uid, command="cb:resume")
     elif action == "cookies":
@@ -440,10 +734,83 @@ async def handle_admin_callback(
         )
         await callback.answer(f"Cookies: {health.status} ({health.detail})", show_alert=True)
         return
+    elif action == "health":
+        if admin_repo is not None:
+            await admin_repo.record_audit_log(admin_user_id=uid, command="cb:health")
+        card = await _render_health_card(
+            bot=bot_ref,
+            redis_client=redis_client,
+            settings=settings,
+            bot_started_at=bot_started_at,
+        )
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_text(card, reply_markup=_admin_menu_keyboard(paused))
+        await callback.answer()
+        return
+    elif action == "groups":
+        if admin_repo is not None:
+            await admin_repo.record_audit_log(admin_user_id=uid, command="cb:groups")
+        card = await _render_groups_card(
+            admin_repo,
+            redis_client=redis_client,
+            settings=settings,
+            bot_started_at=bot_started_at,
+        )
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_text(card, reply_markup=_admin_menu_keyboard(paused))
+        await callback.answer()
+        return
+    elif action == "providers":
+        if admin_repo is not None:
+            await admin_repo.record_audit_log(admin_user_id=uid, command="cb:providers")
+        card = _render_providers_card(compat_registry, circuit_breaker)
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_text(card, reply_markup=_admin_menu_keyboard(paused))
+        await callback.answer()
+        return
 
-    paused = await is_bot_paused(redis_client)
-    card = await _render_stats_card(admin_repo, redis_client, compat_registry)
+    card = await _render_stats_card(
+        admin_repo,
+        redis_client,
+        compat_registry,
+        bot=bot_ref,
+        settings=settings,
+        bot_started_at=bot_started_at,
+    )
     card += f"\n✅ <b>UPDATED</b> · Admin <code>{uid}</code>"
     with contextlib.suppress(TelegramBadRequest):
         await callback.message.edit_text(card, reply_markup=_admin_menu_keyboard(paused))
     await callback.answer()
+
+
+@unauthorized_router.message(Command(*_ADMIN_COMMAND_NAMES))
+async def handle_unauthorized_admin_command(message: Message) -> None:
+    """Silently ignore and log unauthorized admin command attempts."""
+    uid = message.from_user.id if message.from_user else None
+    cid = getattr(message.chat, "id", None)
+    cmd = (message.text or "").split(maxsplit=1)[0]
+    logger.warning(
+        "unauthorized_admin_attempt",
+        user_id=uid,
+        chat_id=cid,
+        command=cmd,
+    )
+
+
+@unauthorized_router.callback_query(F.data.startswith("adm:"))
+async def handle_unauthorized_admin_callback(callback: CallbackQuery) -> None:
+    """Reject and log unauthorized admin inline panel callbacks."""
+    uid = callback.from_user.id if callback.from_user else None
+    cid = callback.message.chat.id if isinstance(callback.message, Message) else None
+    logger.warning(
+        "unauthorized_admin_attempt",
+        user_id=uid,
+        chat_id=cid,
+        callback_data=callback.data,
+    )
+    with contextlib.suppress(TelegramBadRequest):
+        await callback.answer("⛔ Admin access required.", show_alert=True)
+
+
+router.include_router(privileged_router)
+router.include_router(unauthorized_router)

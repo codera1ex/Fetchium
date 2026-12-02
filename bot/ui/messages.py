@@ -17,20 +17,42 @@ def format_duration(seconds: int | None) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
-def build_start_message(first_name: str | None) -> str:
-    """Return the /start welcome card formatted in crisp Telegram HTML."""
+def _tg_emoji(emoji_id: str, fallback: str, *, enabled: bool = True) -> str:
+    """Render a Telegram custom emoji tag with a clean Unicode fallback."""
+    if not enabled or not emoji_id:
+        return fallback
+    return f'<tg-emoji emoji-id="{escape(emoji_id)}">{fallback}</tg-emoji>'
+
+
+def build_start_message(
+    first_name: str | None,
+    *,
+    use_custom_emojis: bool = True,
+) -> str:
+    """Return a clean, minimal /start welcome caption in Telegram HTML (no command clutter)."""
     safe_name = escape(first_name) if first_name else "there"
+    spark = _tg_emoji("5368324170671202286", "✨", enabled=use_custom_emojis)
+    link_icon = _tg_emoji("5271604874419647061", "🔗", enabled=use_custom_emojis)
     return (
-        f"✨ <b>Media Saveo Bot</b>\n"
+        f"{spark} <b>Media Saveo Bot</b>\n"
         f"Welcome, <b>{safe_name}</b>.\n\n"
+        f"<blockquote>{link_icon} Send or paste any public media or file link to start "
+        "downloading right away — up to <code>2 GB</code> in chat or groups.</blockquote>"
+    )
+
+
+def build_platforms_message(*, use_custom_emojis: bool = True) -> str:
+    """Return a clean summary of supported sources for the start keyboard menu."""
+    globe = _tg_emoji("5447410659077661506", "🌐", enabled=use_custom_emojis)
+    return (
+        f"{globe} <b>Supported Sources</b>\n\n"
         "<blockquote>"
-        "Paste any public video, audio, or photo link to inspect formats "
-        "and receive it directly in Telegram (up to <code>2 GB</code>)."
+        "• <b>Video &amp; Reels:</b> YouTube, Instagram, TikTok, X, Reddit, Vimeo\n"
+        "• <b>Images &amp; Carousels:</b> Instagram, Pinterest &amp; web galleries\n"
+        "• <b>Cloud Files:</b> TeraBox (<code>1 hour</code> chat retention)\n"
+        "• <b>Direct Media:</b> Direct video, audio &amp; document links"
         "</blockquote>\n\n"
-        "<b>Commands</b>\n"
-        "• <code>/dl &lt;url&gt;</code> — Download video or album\n"
-        "• <code>/audio &lt;url&gt;</code> — Quick MP3 extraction\n"
-        "• <code>/status</code> · <code>/cancel</code> · <code>/help</code>"
+        "Just drop a link anywhere in chat to begin."
     )
 
 

@@ -33,6 +33,7 @@ from core.queue.redis_client import close_redis_client, get_redis_client_from_se
 from core.runtime import install_shutdown_signals
 from core.security.cookies import log_cookies_startup_status
 from database.repositories.admin_repo import AdminRepository
+from database.repositories.group_repo import GroupRepository
 from database.repositories.job_repo import JobRepository
 from database.repositories.user_repo import UserRepository
 from database.session import create_session_factory, create_warm_engine_from_settings
@@ -205,6 +206,7 @@ async def run_bot() -> None:
     engine = await create_warm_engine_from_settings(settings)
     session_factory = create_session_factory(engine)
     user_repo = UserRepository(session_factory)
+    group_repo = GroupRepository(session_factory)
     job_repo = JobRepository(session_factory)
     admin_repo = AdminRepository(session_factory)
 
@@ -287,6 +289,7 @@ async def run_bot() -> None:
         admin_user_ids=settings.admin_user_ids,
         admin_repo=admin_repo,
         user_repo=user_repo,
+        group_repo=group_repo,
         circuit_breaker=circuit_breaker,
         compat_registry=compat_registry,
         media_cache=media_cache,

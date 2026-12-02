@@ -30,8 +30,10 @@ from core.config import Settings
 from core.contracts.media import DiscoveryCountKind
 from core.errors.taxonomy import ErrorCode, MediaSaveoError, get_user_safe_message
 from core.logging import bind_request_context, clear_request_context, generate_request_id
+from core.metrics import record_daily_activity
 from core.providers.format_normalizer import select_group_auto_format
 from core.queue.job_queue import DEFAULT_STALE_MAX_AGE_SECONDS, is_request_stale
+from database.repositories.group_repo import GroupRepository
 
 router = Router(name="urls")
 
@@ -90,6 +92,7 @@ async def _process_url_intake(
     redis_client: Redis | None = None,
     bot_started_at: float | None = None,
     settings: Settings | None = None,
+    group_repo: GroupRepository | None = None,
 ) -> None:
     bind_request_context(request_id=generate_request_id())
     try:
@@ -102,6 +105,7 @@ async def _process_url_intake(
             redis_client=redis_client,
             bot_started_at=bot_started_at,
             settings=settings,
+            group_repo=group_repo,
         )
     finally:
         clear_request_context()
@@ -117,6 +121,7 @@ async def _process_url_intake_impl(
     redis_client: Redis | None = None,
     bot_started_at: float | None = None,
     settings: Settings | None = None,
+    group_repo: GroupRepository | None = None,
 ) -> None:
     if message.from_user is None:
         return
@@ -169,6 +174,31 @@ async def _process_url_intake_impl(
             build_error_card("Extraction workers are initializing. Please try again shortly."),
         )
         return
+
+    _fire_bg_ui(
+        record_daily_activity(
+            redis_client,
+            user_id=message.from_user.id,
+            chat_id=message.chat.id,
+            is_group=is_group,
+        )
+    )
+    if is_group and group_repo is not None:
+
+        async def _safe_group_upsert() -> None:
+            with contextlib.suppress(Exception):
+                res = group_repo.upsert_group(
+                    message.chat.id,
+                    title=getattr(message.chat, "title", None),
+                    chat_type=str(getattr(message.chat, "type", "supergroup")).lower(),
+                    username=getattr(message.chat, "username", None),
+                    is_active=True,
+                    increment_interaction=True,
+                )
+                if inspect.isawaitable(res):
+                    await res
+
+        _fire_bg_ui(_safe_group_upsert())
 
     bot_obj = getattr(message, "bot", None)
     if bot_obj is not None:
@@ -394,6 +424,7 @@ async def handle_dl_command(
     redis_client: Redis | None = None,
     bot_started_at: float | None = None,
     settings: Settings | None = None,
+    group_repo: GroupRepository | None = None,
 ) -> None:
     """Handle /dl <url> command."""
     await _process_url_intake(
@@ -405,6 +436,7 @@ async def handle_dl_command(
         redis_client=redis_client,
         bot_started_at=bot_started_at,
         settings=settings,
+        group_repo=group_repo,
     )
 
 
@@ -416,6 +448,7 @@ async def handle_audio_command(
     redis_client: Redis | None = None,
     bot_started_at: float | None = None,
     settings: Settings | None = None,
+    group_repo: GroupRepository | None = None,
 ) -> None:
     """Handle /audio <url> command for quick audio extraction."""
     await _process_url_intake(
@@ -427,6 +460,7 @@ async def handle_audio_command(
         redis_client=redis_client,
         bot_started_at=bot_started_at,
         settings=settings,
+        group_repo=group_repo,
     )
 
 
@@ -438,6 +472,7 @@ async def handle_url_message(
     redis_client: Redis | None = None,
     bot_started_at: float | None = None,
     settings: Settings | None = None,
+    group_repo: GroupRepository | None = None,
 ) -> None:
     """Detect URLs sent directly in chat messages or media captions."""
     raw = message.text or message.caption
@@ -450,4 +485,5 @@ async def handle_url_message(
         redis_client=redis_client,
         bot_started_at=bot_started_at,
         settings=settings,
+        group_repo=group_repo,
     )

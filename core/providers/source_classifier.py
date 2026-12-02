@@ -51,6 +51,7 @@ _KNOWN_OTHER_PLATFORMS: dict[str, str] = {
 }
 
 SAFETY_AUTODELETE_SECONDS = 60
+TERABOX_RETENTION_SECONDS = 3600
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +69,16 @@ def _match_domain(host: str, mapping: dict[str, str]) -> str | None:
         if clean == domain or clean.endswith(f".{domain}"):
             return label
     return None
+
+
+def _format_retention_duration(seconds: int) -> str:
+    if seconds >= 3600:
+        hours = seconds // 3600
+        return "1 hour" if hours == 1 else f"{hours} hours"
+    if seconds >= 60:
+        mins = seconds // 60
+        return "1 minute" if mins == 1 else f"{mins} minutes"
+    return "1 second" if seconds == 1 else f"{seconds} seconds"
 
 
 def classify_source(url: str, *, provider_id: str | None = None) -> SourceClassification:
@@ -90,6 +101,13 @@ def classify_source(url: str, *, provider_id: str | None = None) -> SourceClassi
         )
 
     other = _match_domain(host, _KNOWN_OTHER_PLATFORMS)
+    if other == "TeraBox" or (provider_id or "").strip().lower() == "terabox":
+        return SourceClassification(
+            source_name="TeraBox",
+            is_core_trusted=False,
+            auto_delete_seconds=TERABOX_RETENTION_SECONDS,
+        )
+
     if other is not None:
         return SourceClassification(
             source_name=other,
@@ -125,10 +143,11 @@ def build_delivery_caption(
         f"{prefix}<b>{safe_title}</b>",
         f"📌 <b>Source:</b> <code>{safe_source}</code>",
     ]
-    if not classification.is_core_trusted:
+    if not classification.is_core_trusted and classification.auto_delete_seconds is not None:
+        ttl_label = _format_retention_duration(classification.auto_delete_seconds)
         lines.append(
             "\n<blockquote>⏳ <b>Safety Notice:</b> Links outside YouTube, Instagram, "
             "and Pinterest are temporary safety downloads and will be automatically "
-            "deleted in <b>1 minute</b>.</blockquote>"
+            f"deleted in <b>{ttl_label}</b>.</blockquote>"
         )
     return "\n".join(lines)

@@ -36,6 +36,7 @@ from core.logging import (
     configure_logging,
     get_logger,
 )
+from core.metrics import record_daily_download, record_transfer_speed
 from core.processing.ffmpeg_processor import FFmpegProcessor
 from core.processing.workspace import JobWorkspace, resolve_fast_temp_root, sanitize_filename
 from core.providers.direct_media_adapter import DirectMediaAdapter
@@ -70,6 +71,7 @@ from core.queue.redis_client import close_redis_client, get_redis_client_from_se
 from core.runtime import install_shutdown_signals
 from core.security.cookies import log_cookies_startup_status
 from database.repositories.cache_repo import MediaCacheRepository
+from database.repositories.group_repo import GroupRepository
 from database.repositories.job_repo import JobRepository
 from database.session import create_session_factory, create_warm_engine_from_settings
 
@@ -107,6 +109,7 @@ async def process_media_task(
     temp_root: Path,
     max_file_size_bytes: int,
     cache_repo: MediaCacheRepository | None = None,
+    group_repo: GroupRepository | None = None,
     bot: Bot | None = None,
     autodelete_tasks: set[asyncio.Task[None]] | None = None,
     worker_started_at: float | None = None,
@@ -409,6 +412,15 @@ async def process_media_task(
                     delivered_msg_ids.extend(cached_audio.delivered_message_ids)
             upload_ms = round((time.perf_counter() - t_cache_up) * 1000.0, 2)
             await _schedule_safety_autodelete()
+            await record_daily_download(
+                getattr(queue, "_redis", None),
+                success=True,
+                cache_hit=True,
+                is_group=task.chat_id < 0,
+            )
+            if task.chat_id < 0 and group_repo is not None:
+                with contextlib.suppress(Exception):
+                    await group_repo.record_group_download(task.chat_id)
             await _purge_job_records()
             await _emit("Completed", title=item_title, percent=100.0, completed=True)
             exec_ms = round((time.perf_counter() - pipeline_started) * 1000.0, 2)
@@ -838,6 +850,22 @@ async def process_media_task(
                         delivered_msg_ids.extend(audio_res.delivered_message_ids)
 
         await _schedule_safety_autodelete()
+        redis_conn = getattr(queue, "_redis", None)
+        await record_daily_download(
+            redis_conn,
+            success=True,
+            cache_hit=used_cache_hit,
+            is_group=task.chat_id < 0,
+        )
+        if not used_cache_hit and processed.file_size_bytes > 0 and download_ms > 0:
+            await record_transfer_speed(
+                redis_conn,
+                bytes_count=processed.file_size_bytes,
+                duration_ms=download_ms,
+            )
+        if task.chat_id < 0 and group_repo is not None:
+            with contextlib.suppress(Exception):
+                await group_repo.record_group_download(task.chat_id)
         await _purge_job_records()
         await _emit("Completed", title=item_title, percent=100.0, completed=True)
         exec_ms = round((time.perf_counter() - pipeline_started) * 1000.0, 2)
@@ -875,6 +903,12 @@ async def process_media_task(
         else:
             await _emit("Cancelled", detail="Cancelled at user request.", completed=True)
     except MediaSaveoError as exc:
+        await record_daily_download(
+            getattr(queue, "_redis", None),
+            success=False,
+            cache_hit=False,
+            is_group=task.chat_id < 0,
+        )
         logger.warning(
             "processing_worker_mediasaveo_error",
             job_id=task.job_id,
@@ -883,6 +917,12 @@ async def process_media_task(
         )
         await _emit("Failed", detail=exc.user_message, completed=True)
     except Exception:
+        await record_daily_download(
+            getattr(queue, "_redis", None),
+            success=False,
+            cache_hit=False,
+            is_group=task.chat_id < 0,
+        )
         logger.exception("processing_worker_unhandled_error", job_id=task.job_id)
         safe_msg = get_user_safe_message(ErrorCode.PROCESSING_FAILED)
         await _emit("Failed", detail=safe_msg, completed=True)
@@ -920,6 +960,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
     engine = await create_warm_engine_from_settings(settings)
     session_factory = create_session_factory(engine)
     job_repo = JobRepository(session_factory)
+    group_repo = GroupRepository(session_factory)
     cache_repo = MediaCacheRepository(session_factory)
     redis_client = get_redis_client_from_settings(settings)
     set_redirect_cache_redis(redis_client)
@@ -1032,6 +1073,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                 temp_root=effective_temp_root,
                 max_file_size_bytes=settings.max_file_size_bytes,
                 cache_repo=cache_repo,
+                group_repo=group_repo,
                 bot=bot,
                 autodelete_tasks=autodelete_tasks,
                 worker_started_at=worker_started_at,
@@ -1077,6 +1119,11 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
         if in_flight:
             with contextlib.suppress(Exception):
                 await asyncio.gather(*in_flight, return_exceptions=True)
+        for ad_task in list(autodelete_tasks):
+            ad_task.cancel()
+        if autodelete_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*autodelete_tasks, return_exceptions=True)
         if mtproto is not None:
             await mtproto.close()
         await bot.session.close()

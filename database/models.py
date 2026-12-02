@@ -30,6 +30,7 @@ class User(Base):
     """Telegram user record."""
 
     __tablename__ = "users"
+    __table_args__ = (Index("idx_users_last_active", "last_active_at"),)
 
     telegram_user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     username: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -43,6 +44,28 @@ class User(Base):
     )
 
     jobs: Mapped[list["Job"]] = relationship(back_populates="user")
+
+
+class TelegramGroup(Base):
+    """Tracked Telegram group/supergroup chat for analytics and lifecycle state."""
+
+    __tablename__ = "telegram_groups"
+    __table_args__ = (Index("idx_groups_active_last_seen", "is_active", "last_active_at"),)
+
+    telegram_chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    title: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    chat_type: Mapped[str] = mapped_column(String(32), default="supergroup", nullable=False)
+    username: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    total_interactions: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_downloads: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    added_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    last_active_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Job(Base):
