@@ -200,6 +200,40 @@ async def _process_url_intake_impl(
 
         _fire_bg_ui(_safe_group_upsert())
 
+    preflight_consumed = False
+    preflight_fn = getattr(job_service, "preflight_intake", None)
+    if callable(preflight_fn):
+        try:
+            preflight_res = preflight_fn(
+                user_id=message.from_user.id,
+                url=url,
+                check_rate_limit=True,
+            )
+            if inspect.isawaitable(preflight_res):
+                await preflight_res
+            preflight_consumed = True
+        except MediaSaveoError as exc:
+            err_msg = exc.user_message
+            await send_with_flood_guard(
+                lambda: message.answer(build_error_card(err_msg)),
+                scope="url_error",
+                chat_id=message.chat.id,
+                max_wait_seconds=3.0,
+                retry_once=False,
+            )
+            return
+        except Exception:
+            await send_with_flood_guard(
+                lambda: message.answer(
+                    build_error_card(get_user_safe_message(ErrorCode.PROCESSING_FAILED))
+                ),
+                scope="url_error",
+                chat_id=message.chat.id,
+                max_wait_seconds=3.0,
+                retry_once=False,
+            )
+            return
+
     bot_obj = getattr(message, "bot", None)
     if bot_obj is not None:
         with contextlib.suppress(Exception):
@@ -225,13 +259,18 @@ async def _process_url_intake_impl(
         if status_msg is None:
             return
         try:
-            job_id_res = enqueue_direct(
-                user_id=message.from_user.id,
-                chat_id=message.chat.id,
-                status_message_id=status_msg.message_id,
-                url=url,
-                prefer_audio=prefer_audio,
-            )
+            direct_kwargs: dict[str, object] = {
+                "user_id": message.from_user.id,
+                "chat_id": message.chat.id,
+                "status_message_id": status_msg.message_id,
+                "url": url,
+                "prefer_audio": prefer_audio,
+            }
+            if preflight_consumed:
+                with contextlib.suppress(ValueError, TypeError):
+                    if "skip_rate_limit" in inspect.signature(enqueue_direct).parameters:
+                        direct_kwargs["skip_rate_limit"] = True
+            job_id_res = enqueue_direct(**direct_kwargs)
             job_id = await job_id_res if inspect.isawaitable(job_id_res) else str(job_id_res)
         except MediaSaveoError as exc:
             await _safe_edit_status(status_msg, build_error_card(exc.user_message))
@@ -287,12 +326,17 @@ async def _process_url_intake_impl(
         return
 
     try:
-        job_id, discovery = await job_service.start_discovery(
-            user_id=message.from_user.id,
-            chat_id=message.chat.id,
-            url=url,
-            prefer_audio=prefer_audio,
-        )
+        disc_kwargs: dict[str, object] = {
+            "user_id": message.from_user.id,
+            "chat_id": message.chat.id,
+            "url": url,
+            "prefer_audio": prefer_audio,
+        }
+        if preflight_consumed:
+            with contextlib.suppress(ValueError, TypeError):
+                if "skip_rate_limit" in inspect.signature(job_service.start_discovery).parameters:
+                    disc_kwargs["skip_rate_limit"] = True
+        job_id, discovery = await job_service.start_discovery(**disc_kwargs)  # type: ignore[arg-type]
     except MediaSaveoError as exc:
         await _safe_edit_status(status_msg, build_error_card(exc.user_message))
         return

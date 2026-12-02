@@ -130,13 +130,29 @@ async def default_dns_resolver(hostname: str, port: int) -> list[str]:
     return ips
 
 
-async def validate_url(
+SyncDNSResolver = Callable[[str, int], list[str]]
+
+
+def _default_sync_dns_resolver(hostname: str, port: int) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(
+            hostname,
+            port,
+            family=socket.AF_UNSPEC,
+            type=socket.SOCK_STREAM,
+        )
+    except OSError as exc:
+        raise SSRFError(
+            "DNS_RESOLUTION_FAILED", f"Could not resolve hostname: {hostname}."
+        ) from exc
+    return list(dict.fromkeys(str(item[4][0]) for item in infos if item[4]))
+
+
+def _validate_url_syntax_and_host(
     url: str,
     *,
     allow_non_standard_ports: bool = False,
-    resolver: DNSResolver | None = None,
-) -> ValidatedTarget:
-    """Validate URL scheme, host, port, and all resolved IP addresses against SSRF."""
+) -> tuple[str, str, str, int, tuple[str, ...] | None]:
     candidate = url.strip()
     if not candidate:
         raise SSRFError("INVALID_URL", "URL cannot be empty.")
@@ -166,20 +182,63 @@ async def validate_url(
     if not allow_non_standard_ports and resolved_port not in _STANDARD_PORTS:
         raise SSRFError("BLOCKED_PORT", f"Non-standard port {resolved_port} is blocked.")
 
-    # If hostname is already an IP literal, validate it directly without DNS.
-    ips: tuple[str, ...]
     try:
         ip_literal = validate_ip_address(hostname)
-        ips = (str(ip_literal),)
+        return candidate, scheme, hostname, resolved_port, (str(ip_literal),)
     except SSRFError as literal_exc:
-        # Only re-raise if hostname actually parsed as an IP literal.
         try:
             ipaddress.ip_address(hostname.strip("[]"))
         except ValueError:
-            pass
-        else:
-            raise literal_exc
+            return candidate, scheme, hostname, resolved_port, None
+        raise literal_exc
 
+
+def validate_url_sync(
+    url: str,
+    *,
+    allow_non_standard_ports: bool = False,
+    skip_dns: bool = False,
+    resolver: SyncDNSResolver | None = None,
+) -> ValidatedTarget:
+    """Synchronous SSRF check for blocking calls inside worker threads (e.g. yt-dlp)."""
+    candidate, scheme, hostname, resolved_port, ips = _validate_url_syntax_and_host(
+        url,
+        allow_non_standard_ports=allow_non_standard_ports,
+    )
+    if ips is None:
+        if skip_dns:
+            ips = ()
+        else:
+            active_resolver = resolver or _default_sync_dns_resolver
+            raw_ips = active_resolver(hostname, resolved_port)
+            validated_ips = [str(validate_ip_address(raw_ip)) for raw_ip in raw_ips]
+            if not validated_ips:
+                raise SSRFError("DNS_RESOLUTION_FAILED", "No valid public IPs resolved.") from None
+            ips = tuple(dict.fromkeys(validated_ips))
+
+    return ValidatedTarget(
+        url=candidate,
+        scheme=scheme,
+        hostname=hostname,
+        port=resolved_port,
+        resolved_ips=ips,
+        pinned_ip=ips[0] if ips else "",
+    )
+
+
+async def validate_url(
+    url: str,
+    *,
+    allow_non_standard_ports: bool = False,
+    resolver: DNSResolver | None = None,
+) -> ValidatedTarget:
+    """Validate URL scheme, host, port, and all resolved IP addresses against SSRF."""
+    candidate, scheme, hostname, resolved_port, ips = _validate_url_syntax_and_host(
+        url,
+        allow_non_standard_ports=allow_non_standard_ports,
+    )
+
+    if ips is None:
         active_resolver = resolver or default_dns_resolver
         raw_ips = await active_resolver(hostname, resolved_port)
         validated_ips = [str(validate_ip_address(raw_ip)) for raw_ip in raw_ips]

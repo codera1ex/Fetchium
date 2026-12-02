@@ -61,7 +61,15 @@ _TERABOX_DOMAINS: frozenset[str] = frozenset(
     }
 )
 
-_TERABOX_CDN_KEYWORDS = ("terabox", "1024tera", "baidupcs", "dubox")
+_TERABOX_CDN_DOMAINS: frozenset[str] = frozenset(
+    {
+        "baidupcs.com",
+        "teraboxcdn.com",
+        "terabox-cdn.com",
+        "1024teraboxcdn.com",
+        "duboxcdn.com",
+    }
+)
 
 _SURL_PATH_RE = re.compile(
     r"^/(?:wap/share/)?(?:s|sharing)/(?:link/)?([A-Za-z0-9_-]{4,128})(?:/|$)",
@@ -116,9 +124,11 @@ def is_terabox_url(url: str | None) -> bool:
 
 def _is_terabox_or_cdn_host(url: str) -> bool:
     host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
     if _host_matches_domain(host, _TERABOX_DOMAINS):
         return True
-    return any(keyword in host for keyword in _TERABOX_CDN_KEYWORDS)
+    return _host_matches_domain(host, _TERABOX_CDN_DOMAINS)
 
 
 def extract_terabox_surl(url: str) -> str | None:

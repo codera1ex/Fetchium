@@ -7,9 +7,11 @@ import re
 import shutil
 import time
 from collections.abc import Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import yt_dlp  # type: ignore[import-untyped]
@@ -40,7 +42,13 @@ from core.providers.webpage_fallback import (
 )
 from core.security.cookies import inspect_operator_cookies
 from core.security.redactor import redact_sensitive_text
-from core.security.ssrf import SSRFError, validate_redirect_hop, validate_url, verify_pinned_ip
+from core.security.ssrf import (
+    SSRFError,
+    validate_redirect_hop,
+    validate_url,
+    validate_url_sync,
+    verify_pinned_ip,
+)
 from core.security.url_normalizer import normalize_url
 
 _DEFAULT_EXPAND_SHORT_URL_SAFELY = expand_short_url_safely
@@ -561,6 +569,8 @@ def _classify_ytdlp_error(
     diagnostics: YtdlpDiagnosticSignals | None = None,
 ) -> MediaSaveoError:
     msg = str(exc).lower()
+    if "ssrf_blocked:" in msg:
+        return MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc))
     diag = diagnostics or analyze_ytdlp_diagnostics((), (str(exc),))
     if is_youtube_bot_check_error(exc):
         if diag.cookies_rotated:
@@ -686,7 +696,14 @@ class YtDlpAdapter(BaseProviderAdapter):
         external_downloader: str | None = "auto",
     ) -> None:
         self._operator_cookies_path = operator_cookies_path
-        self._last_cookies_status: str = "not_configured"
+        self._cookies_status_var: ContextVar[str] = ContextVar(
+            f"ytdlp_cookies_status_{id(self)}",
+            default="not_configured",
+        )
+        self._download_metadata_var: ContextVar[dict[str, Any] | None] = ContextVar(
+            f"ytdlp_download_metadata_{id(self)}",
+            default=None,
+        )
         self._operator_po_token: str | None = _clean_optional_config_str(operator_po_token)
         self._operator_youtube_proxy_url: str | None = _clean_optional_config_str(
             operator_youtube_proxy_url
@@ -735,7 +752,8 @@ class YtDlpAdapter(BaseProviderAdapter):
             self._operator_cookies_path,
             require_valid_netscape=True,
         )
-        self._last_cookies_status = "active" if cookies_file is not None else cookies_health.status
+        cookies_status_val = "active" if cookies_file is not None else cookies_health.status
+        self._cookies_status_var.set(cookies_status_val)
         if cookies_file is not None:
             opts["cookiefile"] = str(cookies_file)
         js_caps = inspect_ytdlp_js_capabilities()
@@ -804,11 +822,99 @@ class YtDlpAdapter(BaseProviderAdapter):
             **extra,
         )
 
+    def _wrap_ydl_ssrf_guard(self, ydl: Any, opts: dict[str, Any]) -> Any:
+        has_proxy = bool(opts.get("proxy"))
+        allow_ports = self._allow_non_standard_ports
+
+        def _guard_url(candidate_url: object) -> None:
+            if not isinstance(candidate_url, str) or not candidate_url:
+                return
+            try:
+                validate_url_sync(
+                    candidate_url,
+                    allow_non_standard_ports=allow_ports,
+                    skip_dns=has_proxy,
+                )
+            except SSRFError as exc:
+                raise yt_dlp.utils.DownloadError(f"SSRF_BLOCKED: {exc}") from exc
+
+        orig_urlopen = getattr(ydl, "urlopen", None)
+        if callable(orig_urlopen):
+
+            def guarded_urlopen(req: Any) -> Any:
+                req_url = req if isinstance(req, str) else getattr(req, "url", None)
+                _guard_url(req_url)
+                resp = orig_urlopen(req)
+                final_url = getattr(resp, "url", None)
+                try:
+                    _guard_url(final_url)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        resp.close()
+                    raise
+                return resp
+
+            ydl.urlopen = guarded_urlopen
+
+        director = getattr(ydl, "_request_director", None)
+        orig_send = getattr(director, "send", None) if director is not None else None
+        if director is not None and callable(orig_send):
+
+            def guarded_send(req: Any) -> Any:
+                req_url = req if isinstance(req, str) else getattr(req, "url", None)
+                _guard_url(req_url)
+                resp = orig_send(req)
+                final_url = getattr(resp, "url", None)
+                try:
+                    _guard_url(final_url)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        resp.close()
+                    raise
+                return resp
+
+            director.send = guarded_send
+        return ydl
+
+    def _validate_extracted_info_urls(self, info: dict[str, Any]) -> None:
+        allow_ports = self._allow_non_standard_ports
+        urls_to_check: list[str] = []
+        for top_key in ("url", "manifest_url"):
+            val = info.get(top_key)
+            if isinstance(val, str) and val.strip():
+                urls_to_check.append(val)
+        formats = info.get("formats")
+        if isinstance(formats, list):
+            for fmt in formats:
+                if not isinstance(fmt, dict):
+                    continue
+                for fmt_key in ("url", "manifest_url"):
+                    val = fmt.get(fmt_key)
+                    if isinstance(val, str) and val.strip():
+                        urls_to_check.append(val)
+        for candidate in urls_to_check:
+            scheme = urlsplit(candidate.strip()).scheme.lower()
+            if not scheme:
+                continue
+            try:
+                validate_url_sync(
+                    candidate,
+                    allow_non_standard_ports=allow_ports,
+                    skip_dns=True,
+                )
+            except SSRFError as exc:
+                raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
+
     def _extract_info_sync(self, url: str, opts: dict[str, Any]) -> dict[str, Any]:
         with yt_dlp.YoutubeDL(opts) as ydl:
+            self._wrap_ydl_ssrf_guard(ydl, opts)
             info = ydl.extract_info(url, download=False)
             if not isinstance(info, dict):
                 return {}
+            try:
+                self._validate_extracted_info_urls(info)
+            except MediaSaveoError as exc:
+                raise yt_dlp.utils.DownloadError(f"SSRF_BLOCKED: {exc.detail}") from exc
             return info
 
     def _download_sync(
@@ -817,13 +923,14 @@ class YtDlpAdapter(BaseProviderAdapter):
         opts: dict[str, Any],
     ) -> Path:
         with yt_dlp.YoutubeDL(opts) as ydl:
+            self._wrap_ydl_ssrf_guard(ydl, opts)
             info = ydl.extract_info(url, download=True)
             if not isinstance(info, dict):
                 raise MediaSaveoError(
                     ErrorCode.PROCESSING_FAILED, "yt-dlp returned empty metadata."
                 )
             duration_raw = info.get("duration")
-            self._last_download_metadata: dict[str, Any] = {
+            meta_payload: dict[str, Any] = {
                 "title": str(info.get("title") or info.get("fulltitle") or "").strip()[:512],
                 "duration_seconds": (
                     int(duration_raw) if isinstance(duration_raw, (int, float)) else None
@@ -832,6 +939,10 @@ class YtDlpAdapter(BaseProviderAdapter):
                 "ext": str(info.get("ext") or "mp4"),
                 "extractor": str(info.get("extractor_key") or info.get("extractor") or ""),
             }
+            bucket = self._download_metadata_var.get()
+            if bucket is not None:
+                bucket.clear()
+                bucket.update(meta_payload)
             filename = ydl.prepare_filename(info)
             return Path(filename)
 
@@ -892,7 +1003,7 @@ class YtDlpAdapter(BaseProviderAdapter):
         )
 
         cookies_active = "cookiefile" in opts
-        cookies_status = "active" if cookies_active else self._last_cookies_status
+        cookies_status = "active" if cookies_active else self._cookies_status_var.get()
 
         info: dict[str, Any] = {}
         diagnostics = YtdlpDiagnosticSignals()
@@ -1361,6 +1472,8 @@ class YtDlpAdapter(BaseProviderAdapter):
                 "outtmpl": str(workspace_dir / "%(id)s.%(ext)s"),
                 "max_filesize": request.max_file_size_bytes,
                 "progress_hooks": [_hook],
+                "noplaylist": True,
+                "playlist_items": "1",
             }
         )
         if not request.selected_format.is_audio_only:
@@ -1387,15 +1500,19 @@ class YtDlpAdapter(BaseProviderAdapter):
             }
 
         async def _execute_attempt(attempt_opts: dict[str, Any]) -> Path:
-            self._last_download_metadata = {}
-            candidate = await asyncio.wait_for(
-                asyncio.to_thread(self._download_sync, download_url, attempt_opts),
-                timeout=self._download_timeout,
-            )
-            resolved = _resolve_nonempty_download(candidate, workspace_dir)
-            if metadata_out is not None and self._last_download_metadata:
-                metadata_out.update(self._last_download_metadata)
-            return resolved
+            meta_bucket: dict[str, Any] = {}
+            token = self._download_metadata_var.set(meta_bucket)
+            try:
+                candidate = await asyncio.wait_for(
+                    asyncio.to_thread(self._download_sync, download_url, attempt_opts),
+                    timeout=self._download_timeout,
+                )
+                resolved = _resolve_nonempty_download(candidate, workspace_dir)
+                if metadata_out is not None and meta_bucket:
+                    metadata_out.update(meta_bucket)
+                return resolved
+            finally:
+                self._download_metadata_var.reset(token)
 
         def _resilient_fallback_selector() -> str:
             if request.selected_format.is_audio_only:
@@ -1410,7 +1527,7 @@ class YtDlpAdapter(BaseProviderAdapter):
             downloaded_path = await _execute_attempt(opts)
         except (TimeoutError, yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as exc:
             cookies_active = "cookiefile" in opts
-            cookies_status = "active" if cookies_active else self._last_cookies_status
+            cookies_status = "active" if cookies_active else self._cookies_status_var.get()
             diagnostics = analyze_ytdlp_diagnostics(
                 ydl_logger.warnings,
                 [*ydl_logger.errors, str(exc)],
@@ -1651,6 +1768,8 @@ class YtDlpAdapter(BaseProviderAdapter):
                         "outtmpl": str(workspace_dir / "%(id)s.%(ext)s"),
                         "max_filesize": request.max_file_size_bytes,
                         "progress_hooks": [_hook],
+                        "noplaylist": True,
+                        "playlist_items": "1",
                     }
                 )
                 if not request.selected_format.is_audio_only:

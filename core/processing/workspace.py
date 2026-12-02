@@ -53,7 +53,7 @@ class JobWorkspace:
 def resolve_fast_temp_root(
     configured_root: Path,
     *,
-    use_tmpfs: bool = True,
+    use_tmpfs: bool = False,
     min_free_bytes: int = 512 * 1024 * 1024,
 ) -> Path:
     """Use /dev/shm tmpfs on Linux when writable with safe headroom; else configured_root."""

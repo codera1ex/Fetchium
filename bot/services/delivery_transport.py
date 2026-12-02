@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
@@ -29,18 +30,21 @@ class AiogramDeliveryTransport:
     def __init__(self, bot: Bot, *, upload_timeout_seconds: int = 180) -> None:
         self._bot = bot
         self._upload_timeout_seconds = upload_timeout_seconds
-        self._last_message_ids: list[int] = []
+        self._last_message_ids_var: ContextVar[tuple[int, ...]] = ContextVar(
+            f"aiogram_last_msg_ids_{id(self)}",
+            default=(),
+        )
 
     def pop_last_message_ids(self) -> tuple[int, ...]:
         """Return and clear message IDs created by the most recent send call."""
-        ids = tuple(self._last_message_ids)
-        self._last_message_ids.clear()
+        ids = self._last_message_ids_var.get()
+        self._last_message_ids_var.set(())
         return ids
 
     def _record_message_id(self, msg: object) -> None:
         mid = getattr(msg, "message_id", None)
         if isinstance(mid, int):
-            self._last_message_ids.append(mid)
+            self._last_message_ids_var.set((*self._last_message_ids_var.get(), mid))
 
     async def _send_with_retry[T](self, action: Callable[[], Awaitable[T]]) -> T:
         """Retry once on transient TelegramNetworkError or bounded TelegramRetryAfter."""
@@ -71,7 +75,7 @@ class AiogramDeliveryTransport:
         caption: str | None = None,
         reply_markup: InlineKeyboardMarkup | None = None,
     ) -> None:
-        self._last_message_ids.clear()
+        self._last_message_ids_var.set(())
         try:
             if media_type == OutputKind.VIDEO_MP4.value:
                 msg = await self._send_with_retry(
@@ -131,7 +135,7 @@ class AiogramDeliveryTransport:
         caption: str | None = None,
         reply_markup: InlineKeyboardMarkup | None = None,
     ) -> tuple[str | None, str | None]:
-        self._last_message_ids.clear()
+        self._last_message_ids_var.set(())
         paths_to_validate = (
             [output.file_path, *output.extra_file_paths]
             if output.output_kind == OutputKind.ALBUM

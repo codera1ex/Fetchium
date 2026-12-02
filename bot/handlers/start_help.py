@@ -387,6 +387,19 @@ async def _dispatch_welcome_response(
     )
 
 
+def _build_referral_confirmation(outcome: ReferralOutcome | None) -> str | None:
+    if outcome is None or not outcome.credited or outcome.referrer_id is None:
+        return None
+    referrer_label = _format_person_label(
+        outcome.referrer_name,
+        outcome.referrer_username,
+        outcome.referrer_id,
+    )
+    return (
+        f"🎉 You were referred by <b>{referrer_label}</b> (ID: <code>{outcome.referrer_id}</code>)."
+    )
+
+
 @router.message(CommandStart())
 async def handle_start(
     message: Message,
@@ -395,6 +408,7 @@ async def handle_start(
     user_repo: UserRepository | None = None,
     group_repo: GroupRepository | None = None,
     referral_repo: ReferralRepository | None = None,
+    force_join_service: ForceJoinService | None = None,
     redis_client: Redis | None = None,
 ) -> None:
     """Handle /start in DMs or groups, apply new-user referrals, and send welcome card."""
@@ -406,6 +420,8 @@ async def handle_start(
 
     raw_ref = (command.args if command is not None else None) or getattr(message, "text", None)
     referrer_id = parse_referral_referrer_id(raw_ref)
+    if referrer_id is None and user is not None and force_join_service is not None:
+        referrer_id = await force_join_service.pop_pending_referrer(user.id)
 
     outcome = await _track_welcome_interaction(
         user_id=user.id if user is not None else None,
@@ -449,17 +465,7 @@ async def handle_start(
             message.bot, chat_id=message.chat.id, sticker_id=welcome_sticker
         )
 
-    referral_confirmation: str | None = None
-    if outcome is not None and outcome.credited and outcome.referrer_id is not None:
-        referrer_label = _format_person_label(
-            outcome.referrer_name,
-            outcome.referrer_username,
-            outcome.referrer_id,
-        )
-        referral_confirmation = (
-            f"🎉 You were referred by <b>{referrer_label}</b> "
-            f"(ID: <code>{outcome.referrer_id}</code>)."
-        )
+    referral_confirmation = _build_referral_confirmation(outcome)
 
     greeting_name = first_name or getattr(message.chat, "title", None)
     await _dispatch_welcome_response(
@@ -575,6 +581,10 @@ async def handle_help(message: Message) -> None:
 async def handle_force_join_verify(
     callback: CallbackQuery,
     force_join_service: ForceJoinService | None = None,
+    user_repo: UserRepository | None = None,
+    group_repo: GroupRepository | None = None,
+    referral_repo: ReferralRepository | None = None,
+    redis_client: Redis | None = None,
 ) -> None:
     """Clear membership cache and immediately re-check Force-Join status."""
     if force_join_service is None or not force_join_service.is_enabled:
@@ -597,11 +607,38 @@ async def handle_force_join_verify(
         )
         return
 
+    pending_referrer_id = await force_join_service.pop_pending_referrer(user_id)
+    chat = (
+        getattr(callback.message, "chat", None) if isinstance(callback.message, Message) else None
+    )
+    outcome = await _track_welcome_interaction(
+        user_id=user_id,
+        username=getattr(callback.from_user, "username", None),
+        first_name=getattr(callback.from_user, "first_name", None),
+        chat_id=getattr(chat, "id", user_id) if chat is not None else user_id,
+        chat_type=(
+            str(getattr(chat, "type", "private")).lower() if chat is not None else "private"
+        ),
+        chat_title=getattr(chat, "title", None) if chat is not None else None,
+        chat_username=getattr(chat, "username", None) if chat is not None else None,
+        user_repo=user_repo,
+        group_repo=group_repo,
+        referral_repo=referral_repo,
+        referrer_id=pending_referrer_id,
+        redis_client=redis_client,
+    )
+    await _notify_referrer_credit(bot=bot, outcome=outcome)
+    referral_confirmation = _build_referral_confirmation(outcome)
+
     if isinstance(callback.message, Message):
         first_name = callback.from_user.first_name
         with contextlib.suppress(TelegramBadRequest, TelegramRetryAfter):
             await callback.message.edit_text(
-                text=build_start_message(first_name, use_custom_emojis=False),
+                text=build_start_message(
+                    first_name,
+                    use_custom_emojis=False,
+                    referral_confirmation=referral_confirmation,
+                ),
                 reply_markup=build_start_keyboard(use_custom_emojis=False),
             )
     with contextlib.suppress(TelegramBadRequest, TelegramRetryAfter):

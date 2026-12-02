@@ -22,7 +22,7 @@ sudo chown -R codera1ex:codera1ex /home/codera1ex/MediaSaveo /var/lib/mediasaveo
      - `WEBHOOK_SECRET=<random-secret>`
    - Neon PostgreSQL pooler `DATABASE_URL` (`DB_POOL_SIZE=5`, `DB_MAX_OVERFLOW=10`)
    - Upstash/Redis TLS `REDIS_URL=rediss://...` (`REDIS_MAX_CONNECTIONS=100`)
-   - `JOB_TEMP_ROOT=/var/lib/mediasaveo/jobs`, `ENABLE_TMPFS_WORKSPACE=true`, `JOB_TEMP_TTL_SECONDS=1800`
+   - `JOB_TEMP_ROOT=/var/lib/mediasaveo/jobs`, `ENABLE_TMPFS_WORKSPACE=false`, `JOB_TEMP_TTL_SECONDS=1800`
    - Optional `OPERATOR_COOKIES_PATH=/home/codera1ex/MediaSaveo/cookies.txt` (or `/home/codera1ex/cookies.txt`), leave blank if unused; leave `OPERATOR_PO_TOKEN=` blank if unused.
 
 3. Copy `.service` and `@.service` files to `/etc/systemd/system/`, reload, and start:

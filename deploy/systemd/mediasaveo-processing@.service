@@ -17,7 +17,7 @@ TimeoutStopSec=30
 KillSignal=SIGTERM
 NoNewPrivileges=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/mediasaveo/jobs /dev/shm
+ReadWritePaths=/var/lib/mediasaveo/jobs
 LimitNOFILE=65536
 
 [Install]

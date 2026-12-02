@@ -17,7 +17,7 @@ TimeoutStopSec=20
 KillSignal=SIGTERM
 NoNewPrivileges=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/mediasaveo/jobs /dev/shm
+ReadWritePaths=/var/lib/mediasaveo/jobs
 
 [Install]
 WantedBy=multi-user.target

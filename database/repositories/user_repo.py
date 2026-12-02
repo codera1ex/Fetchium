@@ -1,6 +1,8 @@
 """Async repository for Telegram user records."""
 
+import inspect
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -66,3 +68,22 @@ class UserRepository:
             )
             result = await session.execute(stmt)
             return [int(uid) for uid in result.scalars().all()]
+
+    async def is_user_banned(self, telegram_user_id: int) -> bool:
+        """Return True when the user exists in the database and is marked as banned."""
+        async with self._session_factory() as session:
+            stmt = select(User.is_banned).where(User.telegram_user_id == telegram_user_id)
+            result = await session.execute(stmt)
+            return bool(result.scalar_one_or_none())
+
+
+async def is_repo_user_banned(user_repo: Any | None, user_id: int) -> bool:
+    """Safely query user_repo.is_user_banned without trusting bare mock truthiness."""
+    if user_repo is None:
+        return False
+    is_banned_fn = getattr(user_repo, "is_user_banned", None)
+    if not callable(is_banned_fn):
+        return False
+    res = is_banned_fn(user_id)
+    val = await res if inspect.isawaitable(res) else res
+    return val is True

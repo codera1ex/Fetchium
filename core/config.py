@@ -76,7 +76,7 @@ class Settings(BaseSettings):
 
     # Worker Isolation, Limits & Storage
     job_temp_root: Path = Path("/var/lib/mediasaveo/jobs")
-    enable_tmpfs_workspace: bool = True
+    enable_tmpfs_workspace: bool = False
     job_temp_ttl_seconds: int = Field(default=3600, ge=60)
     discovery_cache_ttl_seconds: int = Field(default=900, ge=30, le=86_400)
     max_file_size_bytes: int = Field(default=2_097_152_000, ge=1_048_576)

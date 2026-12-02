@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import re
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 from telethon import TelegramClient  # type: ignore[import-untyped]
@@ -79,66 +80,75 @@ class BotTokenMTProtoUploader:
         self._bot_token = bot_token.strip()
         self._session_name = session_name
         self._client: TelegramClient | None = None
-        self._last_message_ids: list[int] = []
+        self._start_lock = asyncio.Lock()
+        self._last_message_ids_var: ContextVar[tuple[int, ...]] = ContextVar(
+            f"mtproto_last_msg_ids_{id(self)}",
+            default=(),
+        )
 
     def pop_last_message_ids(self) -> tuple[int, ...]:
         """Return and clear Telegram message IDs created by the most recent upload."""
-        ids = tuple(self._last_message_ids)
-        self._last_message_ids.clear()
+        ids = self._last_message_ids_var.get()
+        self._last_message_ids_var.set(())
         return ids
 
     async def start(self) -> None:
         """Initialize and authenticate Telethon strictly with bot_token."""
         if self._client is not None:
             return
-        cred_issue = validate_mtproto_credentials(
-            api_id=self._api_id,
-            api_hash=self._api_hash,
-            bot_token=self._bot_token,
-        )
-        if cred_issue is not None:
-            logger.error("mtproto_credentials_invalid", reason=cred_issue)
-            raise MediaSaveoError(
-                ErrorCode.PROCESSING_FAILED,
-                f"Invalid MTProto credentials: {cred_issue}",
-                user_message=(
-                    "Large-file upload (>50 MB) is unavailable due to invalid Telegram API "
-                    "credentials on the server."
-                ),
+        async with self._start_lock:
+            if self._client is not None:
+                return
+            cred_issue = validate_mtproto_credentials(
+                api_id=self._api_id,
+                api_hash=self._api_hash,
+                bot_token=self._bot_token,
             )
+            if cred_issue is not None:
+                logger.error("mtproto_credentials_invalid", reason=cred_issue)
+                raise MediaSaveoError(
+                    ErrorCode.PROCESSING_FAILED,
+                    f"Invalid MTProto credentials: {cred_issue}",
+                    user_message=(
+                        "Large-file upload (>50 MB) is unavailable due to invalid Telegram API "
+                        "credentials on the server."
+                    ),
+                )
 
-        client = TelegramClient(self._session_name, self._api_id, self._api_hash)
-        try:
-            await client.start(bot_token=self._bot_token)
-        except _AUTH_RPC_ERRORS as exc:
-            logger.error(
-                "mtproto_auth_failed",
-                error_type=type(exc).__name__,
-                error=str(exc),
-            )
-            with contextlib.suppress(Exception):
-                await client.disconnect()
-            raise MediaSaveoError(
-                ErrorCode.PROCESSING_FAILED,
-                f"MTProto Bot authentication failed ({type(exc).__name__}): {exc}",
-                user_message=(
-                    "Large-file upload (>50 MB) failed due to invalid Telegram API credentials."
-                ),
-            ) from exc
-        except (RPCError, OSError, TimeoutError, ValueError) as exc:
-            logger.warning(
-                "mtproto_connect_failed",
-                error_type=type(exc).__name__,
-                error=str(exc),
-            )
-            with contextlib.suppress(Exception):
-                await client.disconnect()
-            raise MediaSaveoError(
-                ErrorCode.SOURCE_UNAVAILABLE,
-                f"MTProto connection failed ({type(exc).__name__}): {exc}",
-                user_message="Large-file upload connection failed. Please try a smaller format.",
-            ) from exc
-        self._client = client
+            client = TelegramClient(self._session_name, self._api_id, self._api_hash)
+            try:
+                await client.start(bot_token=self._bot_token)
+            except _AUTH_RPC_ERRORS as exc:
+                logger.error(
+                    "mtproto_auth_failed",
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
+                with contextlib.suppress(Exception):
+                    await client.disconnect()
+                raise MediaSaveoError(
+                    ErrorCode.PROCESSING_FAILED,
+                    f"MTProto Bot authentication failed ({type(exc).__name__}): {exc}",
+                    user_message=(
+                        "Large-file upload (>50 MB) failed due to invalid Telegram API credentials."
+                    ),
+                ) from exc
+            except (RPCError, OSError, TimeoutError, ValueError) as exc:
+                logger.warning(
+                    "mtproto_connect_failed",
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
+                with contextlib.suppress(Exception):
+                    await client.disconnect()
+                raise MediaSaveoError(
+                    ErrorCode.SOURCE_UNAVAILABLE,
+                    f"MTProto connection failed ({type(exc).__name__}): {exc}",
+                    user_message=(
+                        "Large-file upload connection failed. Please try a smaller format."
+                    ),
+                ) from exc
+            self._client = client
 
     async def close(self) -> None:
         """Disconnect the MTProto client."""
@@ -192,7 +202,7 @@ class BotTokenMTProtoUploader:
             if progress_cb is not None:
                 await progress_cb(sent, total)
 
-        self._last_message_ids.clear()
+        self._last_message_ids_var.set(())
         cb = _progress if progress_cb is not None else None
         try:
             file_handle: Any = str(output.file_path)
@@ -271,7 +281,7 @@ class BotTokenMTProtoUploader:
 
         msg_id = getattr(msg, "id", None)
         if isinstance(msg_id, int):
-            self._last_message_ids.append(msg_id)
+            self._last_message_ids_var.set((*self._last_message_ids_var.get(), msg_id))
 
         # Telethon messages do not expose Bot-API string file_id directly;
         # return document id string if available or None so caller handles safely.

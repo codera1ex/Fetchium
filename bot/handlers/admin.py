@@ -35,6 +35,7 @@ from core.config import Settings
 from core.logging import get_logger
 from core.providers.compatibility_registry import CompatibilityRegistry, ProviderStatus
 from core.queue.circuit_breaker import ProviderCircuitBreaker
+from core.queue.job_queue import sync_provider_disabled_state
 from core.security.cookies import validate_netscape_cookies_file
 from database.repositories.admin_repo import AdminRepository
 from database.repositories.referral_repo import (
@@ -642,6 +643,7 @@ async def handle_toggle_provider(
     compat_registry: CompatibilityRegistry | None = None,
     circuit_breaker: ProviderCircuitBreaker | None = None,
     admin_repo: AdminRepository | None = None,
+    redis_client: Redis | None = None,
 ) -> None:
     """Enable or disable a provider_id in the registry and reset circuit breaker."""
     text = (message.text or "").strip()
@@ -651,17 +653,19 @@ async def handle_toggle_provider(
         await message.answer("⚠️ Usage: <code>/disable_provider &lt;provider_id&gt;</code>")
         return
 
-    provider_id = parts[1].strip()
+    provider_id = parts[1].strip().lower()
     target_status: ProviderStatus = "disabled" if is_disable else "verified"
     updated = (
         compat_registry.set_status(provider_id, target_status)
         if compat_registry is not None
         else False
     )
-    if not updated:
+    builtin_adapters = {"terabox", "ytdlp", "gallery_dl", "direct_media"}
+    if not updated and provider_id not in builtin_adapters:
         await message.answer(f"⚠️ Provider <code>{escape(provider_id)}</code> not found")
         return
 
+    await sync_provider_disabled_state(redis_client, provider_id, disabled=is_disable)
     if not is_disable and circuit_breaker is not None:
         circuit_breaker.reset(provider_id)
 

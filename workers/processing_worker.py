@@ -39,6 +39,7 @@ from core.logging import (
 from core.metrics import record_daily_download, record_transfer_speed
 from core.processing.ffmpeg_processor import FFmpegProcessor
 from core.processing.workspace import JobWorkspace, resolve_fast_temp_root, sanitize_filename
+from core.providers.compatibility_registry import CompatibilityRegistry, assert_provider_available
 from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.format_normalizer import select_fallback_format, select_group_auto_format
 from core.providers.gallery_adapter import GalleryDlAdapter
@@ -60,6 +61,7 @@ from core.providers.ytdlp_adapter import (
     YtDlpAdapter,
     log_ytdlp_js_startup_status,
 )
+from core.queue.circuit_breaker import ProviderCircuitBreaker
 from core.queue.job_queue import (
     DEFAULT_STALE_MAX_AGE_SECONDS,
     ProcessingTask,
@@ -73,6 +75,7 @@ from core.security.cookies import log_cookies_startup_status
 from database.repositories.cache_repo import MediaCacheRepository
 from database.repositories.group_repo import GroupRepository
 from database.repositories.job_repo import JobRepository
+from database.repositories.user_repo import UserRepository, is_repo_user_banned
 from database.session import create_session_factory, create_warm_engine_from_settings
 
 logger = get_logger("workers.processing")
@@ -110,6 +113,9 @@ async def process_media_task(
     max_file_size_bytes: int,
     cache_repo: MediaCacheRepository | None = None,
     group_repo: GroupRepository | None = None,
+    user_repo: UserRepository | None = None,
+    compat_registry: CompatibilityRegistry | None = None,
+    circuit_breaker: ProviderCircuitBreaker | None = None,
     bot: Bot | None = None,
     autodelete_tasks: set[asyncio.Task[None]] | None = None,
     worker_started_at: float | None = None,
@@ -239,6 +245,13 @@ async def process_media_task(
         if await queue.is_cancelled(task.job_id):
             raise JobCancelledError()
 
+        if await is_repo_user_banned(user_repo, task.user_id):
+            raise MediaSaveoError(
+                ErrorCode.ACCESS_RESTRICTED,
+                f"User {task.user_id} is banned.",
+                user_message="🚫 Your account has been restricted from using this bot.",
+            )
+
         logger.info(
             "processing_task_received",
             request_id=req_id,
@@ -324,6 +337,26 @@ async def process_media_task(
 
         if selected_fmt is None:
             raise MediaSaveoError(ErrorCode.FORMAT_UNAVAILABLE, "Selected format not available.")
+
+        get_disabled_fn = getattr(queue, "get_disabled_providers", None)
+        disabled_providers: set[str] = set()
+        if callable(get_disabled_fn):
+            disabled_res = get_disabled_fn()
+            disabled_providers = (
+                await disabled_res if inspect.isawaitable(disabled_res) else set(disabled_res)
+            )
+        target_for_check = item_source_url or normalized_url
+        resolved_adapter_id = provider_id_hint
+        if not resolved_adapter_id and target_for_check and hasattr(registry, "resolve"):
+            with contextlib.suppress(Exception):
+                resolved_adapter_id = registry.resolve(target_for_check).provider_id
+        assert_provider_available(
+            target_for_check,
+            adapter_id=resolved_adapter_id,
+            compat_registry=compat_registry,
+            circuit_breaker=circuit_breaker,
+            disabled_providers=disabled_providers,
+        )
 
         classification = classify_source(
             normalized_url,
@@ -961,7 +994,10 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
     session_factory = create_session_factory(engine)
     job_repo = JobRepository(session_factory)
     group_repo = GroupRepository(session_factory)
+    user_repo = UserRepository(session_factory)
     cache_repo = MediaCacheRepository(session_factory)
+    compat_registry = CompatibilityRegistry.load_from_manifests()
+    circuit_breaker = ProviderCircuitBreaker()
     redis_client = get_redis_client_from_settings(settings)
     set_redirect_cache_redis(redis_client)
     queue = RedisJobQueue(redis_client)
@@ -1074,6 +1110,9 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                 max_file_size_bytes=settings.max_file_size_bytes,
                 cache_repo=cache_repo,
                 group_repo=group_repo,
+                user_repo=user_repo,
+                compat_registry=compat_registry,
+                circuit_breaker=circuit_breaker,
                 bot=bot,
                 autodelete_tasks=autodelete_tasks,
                 worker_started_at=worker_started_at,

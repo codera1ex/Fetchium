@@ -8,19 +8,27 @@ from collections.abc import Coroutine
 from typing import Any
 from uuid import UUID, uuid4
 
+from bot.middlewares.access_control import BANNED_USER_MESSAGE
 from bot.services.job_facade import JobStatusSnapshot
 from core.contracts.media import DiscoveryCountKind, DiscoveryResult, MediaFormat, MediaItem
 from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.logging import bind_request_context, current_request_id, get_logger
+from core.providers.compatibility_registry import CompatibilityRegistry, assert_provider_available
 from core.providers.registry import ProviderRegistry
 from core.providers.webpage_fallback import expand_short_url_with_cache, is_pin_shortlink
-from core.queue.job_queue import ProcessingTask, ProgressEvent, RedisJobQueue
+from core.queue.circuit_breaker import ProviderCircuitBreaker
+from core.queue.job_queue import (
+    ProcessingTask,
+    ProgressEvent,
+    RedisJobQueue,
+    get_disabled_providers,
+)
 from core.security.redactor import redact_url
 from core.security.ssrf import SSRFError, validate_url
 from core.security.url_normalizer import normalize_url
 from database.models import Job
 from database.repositories.job_repo import JobRepository
-from database.repositories.user_repo import UserRepository
+from database.repositories.user_repo import UserRepository, is_repo_user_banned
 
 logger = get_logger("bot.services.orchestrator")
 
@@ -44,6 +52,8 @@ class OrchestratorJobService:
         discovery_cache_ttl_seconds: int = 900,
         enable_discovery_cache: bool = True,
         allow_non_standard_ports: bool = False,
+        compat_registry: CompatibilityRegistry | None = None,
+        circuit_breaker: ProviderCircuitBreaker | None = None,
     ) -> None:
         self._user_repo = user_repo
         self._job_repo = job_repo
@@ -56,6 +66,8 @@ class OrchestratorJobService:
         self._discovery_cache_ttl_seconds = discovery_cache_ttl_seconds
         self._enable_discovery_cache = enable_discovery_cache
         self._allow_non_standard_ports = allow_non_standard_ports
+        self._compat_registry = compat_registry
+        self._circuit_breaker = circuit_breaker
         self._discovery_ms_by_job: dict[str, float] = {}
         self._discovery_timings_by_job: dict[str, tuple[str, float, float, float]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -107,21 +119,83 @@ class OrchestratorJobService:
                 if inspect.isawaitable(res):
                     await res
 
-    async def _check_rate_limit_and_backpressure(self, user_id: int) -> None:
-        rate_fn = getattr(self._queue, "check_user_rate_limit", None)
-        if callable(rate_fn):
-            res = rate_fn(
-                user_id=user_id,
-                max_requests=self._rate_limit_requests,
-                window_seconds=self._rate_limit_window_seconds,
+    async def _ensure_user_not_banned(self, user_id: int) -> None:
+        if await is_repo_user_banned(self._user_repo, user_id):
+            raise MediaSaveoError(
+                ErrorCode.ACCESS_RESTRICTED,
+                f"User {user_id} is banned.",
+                user_message=BANNED_USER_MESSAGE,
             )
-            allowed = await res if inspect.isawaitable(res) else res
-            if allowed is False:
-                raise MediaSaveoError(
-                    ErrorCode.PROCESSING_FAILED,
-                    "Per-user rate limit exceeded.",
-                    user_message="Too many requests right now. Please wait a moment and try again.",
+
+    async def _ensure_provider_available(
+        self,
+        url: str,
+        *,
+        adapter_id: str | None = None,
+    ) -> None:
+        disabled = await get_disabled_providers(getattr(self._queue, "_redis", None))
+        assert_provider_available(
+            url,
+            adapter_id=adapter_id,
+            compat_registry=self._compat_registry,
+            circuit_breaker=self._circuit_breaker,
+            disabled_providers=disabled,
+        )
+
+    async def preflight_intake(
+        self,
+        *,
+        user_id: int,
+        url: str,
+        check_rate_limit: bool = True,
+    ) -> None:
+        """Run ban, SSRF/URL validation, provider-disable, and rate-limit checks before UI msgs."""
+        await self._ensure_user_not_banned(user_id)
+        try:
+            await validate_url(
+                url,
+                allow_non_standard_ports=self._allow_non_standard_ports,
+            )
+            normalize_url(url)
+        except SSRFError as exc:
+            code = (
+                ErrorCode.INVALID_URL
+                if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
+                else ErrorCode.UNSAFE_DESTINATION
+            )
+            raise MediaSaveoError(code, str(exc)) from exc
+        except ValueError as exc:
+            raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
+
+        await self._ensure_provider_available(url)
+        await self._check_rate_limit_and_backpressure(
+            user_id,
+            consume_rate_limit=check_rate_limit,
+        )
+
+    async def _check_rate_limit_and_backpressure(
+        self,
+        user_id: int,
+        *,
+        consume_rate_limit: bool = True,
+    ) -> None:
+        if consume_rate_limit:
+            rate_fn = getattr(self._queue, "check_user_rate_limit", None)
+            if callable(rate_fn):
+                res = rate_fn(
+                    user_id=user_id,
+                    max_requests=self._rate_limit_requests,
+                    window_seconds=self._rate_limit_window_seconds,
                 )
+                allowed = await res if inspect.isawaitable(res) else res
+                if allowed is False:
+                    raise MediaSaveoError(
+                        ErrorCode.PROCESSING_FAILED,
+                        "Per-user rate limit exceeded.",
+                        user_message=(
+                            "Too many requests right now. Please wait a moment and try again."
+                        ),
+                    )
 
         overload_fn = getattr(self._queue, "is_queue_overloaded", None)
         if callable(overload_fn):
@@ -218,10 +292,16 @@ class OrchestratorJobService:
         chat_id: int,
         url: str,
         prefer_audio: bool = False,
+        skip_rate_limit: bool = False,
     ) -> tuple[str, DiscoveryResult]:
         _ = prefer_audio
         t_start = time.perf_counter()
-        await self._check_rate_limit_and_backpressure(user_id)
+        await self._ensure_user_not_banned(user_id)
+        await self._check_rate_limit_and_backpressure(
+            user_id,
+            consume_rate_limit=not skip_rate_limit,
+        )
+        await self._ensure_provider_available(url)
         await self._user_repo.upsert_user(user_id)
 
         t_val = time.perf_counter()
@@ -396,6 +476,7 @@ class OrchestratorJobService:
         item_index: int,
         format_signature: str,
     ) -> None:
+        await self._ensure_user_not_banned(user_id)
         if await self._is_cancelled_safe(job_id):
             await self._purge_job_records(job_id=job_id, keep_cancel_flag=True)
             raise MediaSaveoError(
@@ -507,9 +588,15 @@ class OrchestratorJobService:
         url: str,
         prefer_audio: bool = False,
         format_signature: str | None = None,
+        skip_rate_limit: bool = False,
     ) -> str:
         """Skip pre-download discovery/DB waits and enqueue single-pass download directly."""
-        await self._check_rate_limit_and_backpressure(user_id)
+        await self._ensure_user_not_banned(user_id)
+        await self._check_rate_limit_and_backpressure(
+            user_id,
+            consume_rate_limit=not skip_rate_limit,
+        )
+        await self._ensure_provider_available(url)
 
         try:
             await validate_url(

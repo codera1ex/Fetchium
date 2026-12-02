@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 ProviderTier = Literal["tier1", "ytdlp", "gallery", "generic"]
@@ -113,3 +113,86 @@ class CompatibilityRegistry:
                     )
                 )
         return registry
+
+
+def resolve_candidate_provider_ids(
+    url: str,
+    *,
+    adapter_id: str | None = None,
+    compat_registry: CompatibilityRegistry | None = None,
+) -> tuple[str, ...]:
+    """Resolve normalized provider IDs (platform + adapter) that apply to a URL."""
+    candidates: list[str] = []
+    if adapter_id:
+        norm_adapter = adapter_id.strip().lower()
+        if norm_adapter:
+            candidates.append(norm_adapter)
+
+    if compat_registry is not None:
+        matched = compat_registry.match_url(url)
+        if matched is not None:
+            pid = matched.provider_id.strip().lower()
+            if pid and pid not in candidates:
+                candidates.append(pid)
+
+    host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
+    if host:
+        is_tb = "terabox" in host or host in {
+            "1024tera.com",
+            "dubox.com",
+            "nephobox.com",
+            "freeterabox.com",
+            "mirrobox.com",
+            "momerybox.com",
+        }
+        if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
+            if "youtube" not in candidates:
+                candidates.append("youtube")
+        elif is_tb and "terabox" not in candidates:
+            candidates.append("terabox")
+    return tuple(candidates)
+
+
+def assert_provider_available(
+    url: str,
+    *,
+    adapter_id: str | None = None,
+    compat_registry: CompatibilityRegistry | None = None,
+    circuit_breaker: Any | None = None,
+    disabled_providers: set[str] | None = None,
+) -> None:
+    """Raise MediaSaveoError(SOURCE_UNAVAILABLE) if the matched provider is disabled or open."""
+    from core.errors.taxonomy import ErrorCode, MediaSaveoError
+
+    matched = compat_registry.match_url(url) if compat_registry is not None else None
+    if matched is not None and matched.status == "disabled":
+        raise MediaSaveoError(
+            ErrorCode.SOURCE_UNAVAILABLE,
+            f"Provider {matched.provider_id} is disabled.",
+            user_message=(
+                f"The {matched.display_name} extractor is temporarily disabled by an administrator."
+            ),
+        )
+
+    candidates = resolve_candidate_provider_ids(
+        url,
+        adapter_id=adapter_id,
+        compat_registry=compat_registry,
+    )
+    disabled_set = {p.strip().lower() for p in disabled_providers} if disabled_providers else set()
+    for pid in candidates:
+        if pid in disabled_set:
+            raise MediaSaveoError(
+                ErrorCode.SOURCE_UNAVAILABLE,
+                f"Provider {pid} is disabled by admin.",
+                user_message=f"The {pid} extractor is temporarily disabled by an administrator.",
+            )
+        if circuit_breaker is not None and not circuit_breaker.allow_request(pid):
+            raise MediaSaveoError(
+                ErrorCode.SOURCE_UNAVAILABLE,
+                f"Provider circuit breaker open for {pid}.",
+                user_message=(
+                    f"The {pid} extractor is temporarily paused due to upstream errors. "
+                    "Please try again later."
+                ),
+            )

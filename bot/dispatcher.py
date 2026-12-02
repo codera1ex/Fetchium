@@ -11,6 +11,7 @@ from bot.handlers.inline import router as inline_router
 from bot.handlers.start_help import router as start_help_router
 from bot.handlers.status import router as status_router
 from bot.handlers.urls import router as urls_router
+from bot.middlewares.access_control import BanCheckMiddleware
 from bot.middlewares.force_join import ForceJoinMiddleware
 from bot.services.callback_store import CallbackStore, InMemoryCallbackStore, RedisCallbackStore
 from bot.services.force_join import ForceJoinService
@@ -65,6 +66,11 @@ def create_dispatcher(
         settings=settings,
         bot_started_at=bot_started_at,
     )
+    ban_middleware = BanCheckMiddleware()
+    dp.message.outer_middleware(ban_middleware)
+    dp.callback_query.outer_middleware(ban_middleware)
+    dp.inline_query.outer_middleware(ban_middleware)
+
     fj_middleware = ForceJoinMiddleware()
     dp.message.outer_middleware(fj_middleware)
     dp.callback_query.outer_middleware(fj_middleware)

@@ -8,13 +8,14 @@ from uuid import UUID
 
 from core.config import get_settings
 from core.contracts.media import DiscoveryCountKind, DiscoveryResult
-from core.errors.taxonomy import MediaSaveoError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.logging import (
     bind_request_context,
     clear_request_context,
     configure_logging,
     get_logger,
 )
+from core.providers.compatibility_registry import CompatibilityRegistry, assert_provider_available
 from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
@@ -25,6 +26,7 @@ from core.providers.terabox_provider import (
 )
 from core.providers.webpage_fallback import close_shared_http_client, set_redirect_cache_redis
 from core.providers.ytdlp_adapter import YtDlpAdapter, log_ytdlp_js_startup_status
+from core.queue.circuit_breaker import ProviderCircuitBreaker
 from core.queue.job_queue import (
     DEFAULT_STALE_MAX_AGE_SECONDS,
     DiscoveryTask,
@@ -36,6 +38,7 @@ from core.runtime import install_shutdown_signals
 from core.security.cookies import log_cookies_startup_status
 from core.security.url_normalizer import normalize_url
 from database.repositories.job_repo import JobRepository
+from database.repositories.user_repo import UserRepository, is_repo_user_banned
 from database.session import create_session_factory, create_warm_engine_from_settings
 
 logger = get_logger("workers.discovery")
@@ -74,6 +77,9 @@ async def process_discovery_task(
     registry: ProviderRegistry,
     job_repo: JobRepository,
     queue: RedisJobQueue,
+    user_repo: UserRepository | None = None,
+    compat_registry: CompatibilityRegistry | None = None,
+    circuit_breaker: ProviderCircuitBreaker | None = None,
     worker_started_at: float | None = None,
     stale_max_age_seconds: float = DEFAULT_STALE_MAX_AGE_SECONDS,
     discovery_cache_ttl_seconds: int = 900,
@@ -109,6 +115,27 @@ async def process_discovery_task(
                 url_hash=url_hash,
             )
             return None
+
+        if await is_repo_user_banned(user_repo, task.user_id):
+            raise MediaSaveoError(
+                ErrorCode.ACCESS_RESTRICTED,
+                f"User {task.user_id} is banned.",
+                user_message="🚫 Your account has been restricted from using this bot.",
+            )
+
+        get_disabled_fn = getattr(queue, "get_disabled_providers", None)
+        disabled_providers: set[str] = set()
+        if callable(get_disabled_fn):
+            disabled_res = get_disabled_fn()
+            disabled_providers = (
+                await disabled_res if inspect.isawaitable(disabled_res) else set(disabled_res)
+            )
+        assert_provider_available(
+            task.url,
+            compat_registry=compat_registry,
+            circuit_breaker=circuit_breaker,
+            disabled_providers=disabled_providers,
+        )
 
         t_db_status = time.perf_counter()
         await job_repo.update_status(job_id=job_uuid, status="DISCOVERING")
@@ -232,6 +259,9 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
     engine = await create_warm_engine_from_settings(settings)
     session_factory = create_session_factory(engine)
     job_repo = JobRepository(session_factory)
+    user_repo = UserRepository(session_factory)
+    compat_registry = CompatibilityRegistry.load_from_manifests()
+    circuit_breaker = ProviderCircuitBreaker()
     redis_client = get_redis_client_from_settings(settings)
     set_redirect_cache_redis(redis_client)
     queue = RedisJobQueue(redis_client)
@@ -288,6 +318,9 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
                 registry=registry,
                 job_repo=job_repo,
                 queue=queue,
+                user_repo=user_repo,
+                compat_registry=compat_registry,
+                circuit_breaker=circuit_breaker,
                 worker_started_at=worker_started_at,
                 stale_max_age_seconds=float(settings.stale_request_max_age_seconds),
                 discovery_cache_ttl_seconds=settings.discovery_cache_ttl_seconds,

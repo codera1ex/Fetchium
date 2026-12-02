@@ -25,6 +25,7 @@ from core.providers.webpage_fallback import (
     is_instagram_url,
     is_pin_shortlink,
     is_pinterest_url,
+    resolve_redirects_safely,
 )
 from core.security.cookies import resolve_operator_cookies_path
 from core.security.ssrf import SSRFError, validate_url
@@ -94,6 +95,7 @@ class GalleryDlAdapter(BaseProviderAdapter):
         self._allow_non_standard_ports = allow_non_standard_ports
         self._max_images = max_images_per_post
         self._timeout = timeout_seconds
+        self._custom_runner = runner is not None
         self._runner = runner or default_subprocess_runner
 
     def can_handle(self, url: str) -> bool:
@@ -118,7 +120,7 @@ class GalleryDlAdapter(BaseProviderAdapter):
         )
         if cookies_file is not None:
             cmd.extend(["--cookies", str(cookies_file)])
-        cmd.append(url)
+        cmd.extend(["--", url])
         return cmd
 
     def _build_base_cmd(self, url: str, *, range_end: int) -> list[str]:
@@ -165,6 +167,22 @@ class GalleryDlAdapter(BaseProviderAdapter):
             redirect_ms = (
                 0.0 if redirect_cache_hit else round((time.perf_counter() - t_redir) * 1000.0, 2)
             )
+        if not self._custom_runner:
+            try:
+                resolved_page = await resolve_redirects_safely(
+                    target_url,
+                    allow_non_standard_ports=self._allow_non_standard_ports,
+                    read_html=False,
+                )
+                target_url = resolved_page.final_url
+            except SSRFError as exc:
+                raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
+            except MediaSaveoError as exc:
+                if exc.code == ErrorCode.UNSAFE_DESTINATION:
+                    raise
+            except Exception:
+                # Upstream site may reject httpx HEAD/GET headers while gallery-dl succeeds.
+                pass
 
         cmd = self._build_cmd(target_url, primary_flag="--dump-json", range_end=cap + 1)
         t_extract = time.perf_counter()
@@ -206,7 +224,19 @@ class GalleryDlAdapter(BaseProviderAdapter):
                 if isinstance(entry, list) and len(entry) >= 2 and entry[0] == 3:
                     media_url = str(entry[1])
                     if media_url.startswith(("http://", "https://")):
+                        try:
+                            await validate_url(
+                                media_url,
+                                allow_non_standard_ports=self._allow_non_standard_ports,
+                            )
+                        except SSRFError as exc:
+                            raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
                         image_urls.append(media_url)
+                    elif "://" in media_url:
+                        raise MediaSaveoError(
+                            ErrorCode.UNSAFE_DESTINATION,
+                            f"Blocked unsafe media URL scheme from extractor: {media_url[:64]}",
+                        )
                     if len(entry) >= 3 and isinstance(entry[2], dict):
                         meta_title = entry[2].get("title") or entry[2].get("description")
                         if isinstance(meta_title, str) and meta_title.strip():
@@ -279,10 +309,26 @@ class GalleryDlAdapter(BaseProviderAdapter):
                 request.source_url,
                 allow_non_standard_ports=self._allow_non_standard_ports,
             )
+            dl_target = request.source_url
+            if not self._custom_runner:
+                try:
+                    resolved_page = await resolve_redirects_safely(
+                        dl_target,
+                        allow_non_standard_ports=self._allow_non_standard_ports,
+                        read_html=False,
+                    )
+                    dl_target = resolved_page.final_url
+                except SSRFError:
+                    raise
+                except MediaSaveoError as exc:
+                    if exc.code == ErrorCode.UNSAFE_DESTINATION:
+                        raise
+                except Exception:
+                    pass
         except SSRFError as exc:
             raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
 
-        cmd = self._build_base_cmd(request.source_url, range_end=self._max_images)
+        cmd = self._build_base_cmd(dl_target, range_end=self._max_images)
         cmd[1:1] = ["-D", str(workspace_dir)]
 
         returncode, _stdout, stderr = await self._runner(cmd, self._timeout)

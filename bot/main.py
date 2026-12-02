@@ -273,6 +273,8 @@ async def run_bot() -> None:
         discovery_cache_ttl_seconds=settings.discovery_cache_ttl_seconds,
         enable_discovery_cache=True,
         allow_non_standard_ports=settings.allow_non_standard_ports,
+        compat_registry=compat_registry,
+        circuit_breaker=circuit_breaker,
     )
 
     force_join_service = ForceJoinService(

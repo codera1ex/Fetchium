@@ -1,10 +1,11 @@
 """Redis-backed async job queue, concurrency limits, cancellation signals, and progress pub/sub."""
 
 import contextlib
+import inspect
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterable
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, cast
 
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
@@ -19,10 +20,59 @@ RUNTIME_STARTUP_KEY_PREFIX = "runtime:started_at:"
 WORKER_HEARTBEAT_KEY_PREFIX = "runtime:heartbeat:"
 SINGLEFLIGHT_KEY_PREFIX = "singleflight:"
 RATE_LIMIT_KEY_PREFIX = "ratelimit:user:"
+PROVIDER_DISABLED_KEY = "provider:disabled"
 DISCOVERY_CACHE_KEY_PREFIX = "cache:discovery:"
 REDIRECT_CACHE_KEY_PREFIX = "cache:redirect:"
 DEFAULT_STALE_MAX_AGE_SECONDS = 120.0
 STALE_GRACE_SECONDS = 3.0
+
+_RATE_LIMIT_LUA = """
+local current = redis.call("INCR", KEYS[1])
+if tonumber(current) == 1 then
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+end
+return current
+"""
+
+
+async def sync_provider_disabled_state(
+    redis_client: Any | None,
+    provider_id: str,
+    *,
+    disabled: bool,
+) -> None:
+    """Persist admin-toggled disabled provider_id into Redis so workers enforce it."""
+    if redis_client is None:
+        return
+    normalized = provider_id.strip().lower()
+    if not normalized:
+        return
+    op = getattr(redis_client, "sadd" if disabled else "srem", None)
+    if callable(op):
+        with contextlib.suppress(Exception):
+            res = op(PROVIDER_DISABLED_KEY, normalized)
+            if inspect.isawaitable(res):
+                await res
+
+
+async def get_disabled_providers(redis_client: Any | None) -> set[str]:
+    """Return normalized provider IDs currently disabled by an administrator."""
+    if redis_client is None:
+        return set()
+    smembers = getattr(redis_client, "smembers", None)
+    if not callable(smembers):
+        return set()
+    with contextlib.suppress(Exception):
+        raw = smembers(PROVIDER_DISABLED_KEY)
+        members = await raw if inspect.isawaitable(raw) else raw
+        if not members:
+            return set()
+        return {
+            (m.decode("utf-8") if isinstance(m, bytes) else str(m)).strip().lower()
+            for m in members
+            if m is not None
+        }
+    return set()
 
 
 def _to_unix_timestamp(value: float | int | datetime | None) -> float | None:
@@ -268,14 +318,40 @@ class RedisJobQueue:
         max_requests: int,
         window_seconds: int,
     ) -> bool:
-        """Enforce O(1) per-user request rate limit in Redis; return True if allowed."""
-        if max_requests <= 0 or window_seconds <= 0 or not hasattr(self._redis, "incr"):
+        """Enforce O(1) atomic per-user request rate limit in Redis; return True if allowed."""
+        if max_requests <= 0 or window_seconds <= 0:
             return True
         key = f"{RATE_LIMIT_KEY_PREFIX}{user_id}"
+        eval_fn = getattr(self._redis, "eval", None)
+        if callable(eval_fn):
+            raw_count = eval_fn(_RATE_LIMIT_LUA, 1, key, str(window_seconds))
+            count = int(await raw_count if inspect.isawaitable(raw_count) else raw_count)
+            return count <= max_requests
+        if not hasattr(self._redis, "incr"):
+            return True
         count = int(await cast(Awaitable[int], self._redis.incr(key)))
         if count == 1 and hasattr(self._redis, "expire"):
             await self._redis.expire(key, window_seconds)
         return count <= max_requests
+
+    async def set_provider_disabled(self, provider_id: str, disabled: bool) -> None:
+        """Persist provider disable flag into Redis."""
+        await sync_provider_disabled_state(self._redis, provider_id, disabled=disabled)
+
+    async def get_disabled_providers(self) -> set[str]:
+        """Return set of disabled provider IDs from Redis."""
+        return await get_disabled_providers(self._redis)
+
+    async def find_disabled_provider(self, provider_ids: Iterable[str]) -> str | None:
+        """Return first provider_id in provider_ids currently disabled in Redis."""
+        disabled = await self.get_disabled_providers()
+        if not disabled:
+            return None
+        for pid in provider_ids:
+            norm = pid.strip().lower()
+            if norm and norm in disabled:
+                return norm
+        return None
 
     @staticmethod
     def _singleflight_key(url_hash: str, format_signature: str) -> str:

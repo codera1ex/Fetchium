@@ -85,6 +85,11 @@ class ForceJoinMiddleware(BaseMiddleware):
         locked_kb = build_force_join_keyboard(force_join.channel_url)
 
         if isinstance(event, Message):
+            from database.repositories.referral_repo import parse_referral_referrer_id
+
+            referrer_id = parse_referral_referrer_id(event.text or "")
+            if referrer_id is not None and referrer_id != user_id:
+                await force_join.store_pending_referrer(user_id, referrer_id)
             await send_optional_sticker(bot, chat_id=event.chat.id, sticker_id=locked_sticker)
             await send_with_flood_guard(
                 lambda: event.answer(locked_text, reply_markup=locked_kb),
