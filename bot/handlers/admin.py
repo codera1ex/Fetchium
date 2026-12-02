@@ -20,12 +20,18 @@ from bot.services.system_telemetry import (
     SystemTelemetrySnapshot,
     collect_system_telemetry,
 )
+from bot.services.telegram_retry import send_with_flood_guard
 from core.config import Settings
 from core.logging import get_logger
 from core.providers.compatibility_registry import CompatibilityRegistry, ProviderStatus
 from core.queue.circuit_breaker import ProviderCircuitBreaker
 from core.security.cookies import validate_netscape_cookies_file
 from database.repositories.admin_repo import AdminRepository
+from database.repositories.referral_repo import (
+    MIN_STAR_WITHDRAWAL,
+    ReferralRepository,
+    StarDeductionError,
+)
 from database.repositories.user_repo import UserRepository
 
 logger = get_logger("bot.admin")
@@ -49,6 +55,8 @@ _ADMIN_COMMAND_NAMES = (
     "disable_provider",
     "enable_provider",
     "cookies_status",
+    "deductstars",
+    "referrals",
 )
 
 # In-memory fallback for pending broadcast drafts when Redis is unavailable (e.g., unit tests).
@@ -96,6 +104,9 @@ def _admin_menu_keyboard(paused: bool) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(text="🌐 Providers", callback_data="adm:providers"),
                 InlineKeyboardButton(text="🍪 Cookies Health", callback_data="adm:cookies"),
+            ],
+            [
+                InlineKeyboardButton(text="⭐ Referrals & Stars", callback_data="adm:referrals"),
             ],
         ]
     )
@@ -349,6 +360,54 @@ def _render_providers_card(
             state = escape(str(info["state"]).upper())
             fails = info["failures"]
             lines.append(f"• <code>{escape(pid)}</code> · <b>{state}</b> (failures: {fails})")
+    return "\n".join(lines)
+
+
+async def _render_referrals_card(referral_repo: ReferralRepository | None) -> str:
+    if referral_repo is None:
+        return (
+            "⭐ <b>Referrals &amp; Stars</b>\n"
+            "<blockquote>Referral repository unavailable.</blockquote>"
+        )
+    overview = await referral_repo.get_referral_overview()
+    top = await referral_repo.list_top_referrers(limit=5)
+    recent_tx = await referral_repo.list_recent_transactions(limit=5)
+    lines = [
+        "⭐ <b>Referrals &amp; Star Payouts</b>\n",
+        "<blockquote>"
+        f"• Total Referrals: <b>{overview.get('total_referrals', 0)}</b>\n"
+        f"• Stars Issued: <b>{overview.get('total_stars_issued', 0)} ⭐</b> · "
+        f"Paid Out: <b>{overview.get('total_stars_redeemed', 0)} ⭐</b>\n"
+        f"• Outstanding Balance: <b>{overview.get('outstanding_stars', 0)} ⭐</b>\n"
+        f"• Claim Eligible (&gt;={MIN_STAR_WITHDRAWAL} ⭐): "
+        f"<b>{overview.get('eligible_claimants', 0)}</b>"
+        "</blockquote>",
+    ]
+    if top:
+        lines.append("\n<b>Top Referrers</b>\n<blockquote>")
+        for row in top:
+            who = (
+                f"@{escape(row.username)}"
+                if row.username
+                else escape(row.first_name or f"User {row.user_id}")
+            )
+            lines.append(
+                f"• <b>#{row.rank}</b> {who} (<code>{row.user_id}</code>) — "
+                f"<b>{row.referral_count}</b> refs · <code>{row.star_balance} ⭐</code>"
+            )
+        lines.append("</blockquote>")
+    if recent_tx:
+        lines.append("\n<b>Recent Star Ledger</b>\n<blockquote>")
+        for tx in recent_tx:
+            sign = "+" if tx.amount > 0 else ""
+            lines.append(
+                f"• <code>{tx.user_id}</code>: <b>{sign}{tx.amount} ⭐</b> "
+                f"(<code>{escape(tx.tx_type)}</code>)"
+            )
+        lines.append("</blockquote>")
+    lines.append(
+        "\n🛠 Deduct payout: <code>/deductstars &lt;user_id&gt; &lt;amount&gt; [note]</code>"
+    )
     return "\n".join(lines)
 
 
@@ -617,11 +676,135 @@ async def handle_cookies_status(
     )
 
 
+@privileged_router.message(Command("referrals"))
+async def handle_admin_referrals(
+    message: Message,
+    referral_repo: ReferralRepository | None = None,
+    admin_repo: AdminRepository | None = None,
+    admin_user_ids: list[int] | None = None,
+) -> None:
+    """Display aggregate referral metrics, eligible claimants, and top referrers."""
+    uid = message.from_user.id if message.from_user else None
+    if admin_user_ids is not None and not is_admin_user(uid, admin_user_ids):
+        logger.warning("unauthorized_admin_attempt", user_id=uid, command="/referrals")
+        return
+    card = await _render_referrals_card(referral_repo)
+    if admin_repo is not None and uid:
+        await admin_repo.record_audit_log(admin_user_id=uid, command="/referrals")
+    await message.answer(card)
+
+
+@privileged_router.message(Command("deductstars"))
+async def handle_admin_deduct_stars(
+    message: Message,
+    referral_repo: ReferralRepository | None = None,
+    admin_repo: AdminRepository | None = None,
+    admin_user_ids: list[int] | None = None,
+) -> None:
+    """Deduct a user's Star credit balance after sending a Telegram Stars payout."""
+    uid = message.from_user.id if message.from_user else None
+    if admin_user_ids is not None and not is_admin_user(uid, admin_user_ids):
+        logger.warning("unauthorized_admin_attempt", user_id=uid, command="/deductstars")
+        return
+    if uid is None:
+        return
+    if referral_repo is None:
+        await message.answer("⚠️ Referral ledger is not initialized.")
+        return
+
+    parts = (message.text or "").strip().split(maxsplit=3)
+    if len(parts) < 3:
+        await message.answer(
+            "⭐ <b>Deduct Stars Payout</b>\n"
+            "⚠️ Usage: <code>/deductstars &lt;user_id&gt; &lt;amount&gt; [note]</code>"
+        )
+        return
+
+    try:
+        target_user_id = int(parts[1])
+        amount = int(parts[2])
+    except ValueError:
+        await message.answer(
+            "⚠️ Both <code>user_id</code> and <code>amount</code> must be integers."
+        )
+        return
+    if amount <= 0:
+        await message.answer("⚠️ Deduction <code>amount</code> must be greater than zero.")
+        return
+
+    note = parts[3].strip() if len(parts) > 3 else None
+    chat_id = getattr(getattr(message, "chat", None), "id", 0) or 0
+    msg_id = getattr(message, "message_id", None)
+    idem_suffix = str(msg_id) if msg_id is not None else secrets.token_hex(4)
+    idempotency_key = f"adm_deduct:{uid}:{chat_id}:{idem_suffix}"
+
+    try:
+        res = await referral_repo.deduct_stars(
+            user_id=target_user_id,
+            amount=amount,
+            admin_id=uid,
+            idempotency_key=idempotency_key,
+            note=note,
+        )
+    except StarDeductionError as exc:
+        await message.answer(
+            f"⚠️ <b>Cannot Deduct Stars</b> (<code>{escape(exc.code)}</code>)\n"
+            f"<blockquote>{escape(exc.detail)}</blockquote>"
+        )
+        return
+
+    if admin_repo is not None:
+        await admin_repo.record_audit_log(
+            admin_user_id=uid,
+            command="/deductstars",
+            payload={
+                "target_user_id": target_user_id,
+                "amount": amount,
+                "balance_before": res.balance_before,
+                "balance_after": res.balance_after,
+                "applied": res.applied,
+                "tx_id": str(res.transaction_id) if res.transaction_id else None,
+            },
+        )
+
+    status_badge = "✅ <b>DEDUCTED</b>" if res.applied else "🔁 <b>ALREADY PROCESSED</b>"
+    tx_ref = str(res.transaction_id)[:8] if res.transaction_id else "n/a"
+    await message.answer(
+        f"⭐ <b>Star Payout Recorded</b> · {status_badge}\n"
+        "<blockquote>"
+        f"• <b>User ID:</b> <code>{target_user_id}</code>\n"
+        f"• <b>Deducted:</b> <code>-{res.amount} ⭐</code>\n"
+        f"• <b>Balance:</b> <code>{res.balance_before} ⭐</code> → "
+        f"<b>{res.balance_after} ⭐</b>\n"
+        f"• <b>Ledger Tx:</b> <code>{tx_ref}</code>"
+        "</blockquote>"
+    )
+
+    bot_ref = getattr(message, "bot", None)
+    if res.applied and bot_ref is not None:
+        user_notice = (
+            "🎁 <b>Star Reward Payout Processed!</b>\n\n"
+            "<blockquote>"
+            f"• <b>Amount Deducted:</b> <code>-{res.amount} ⭐</code>\n"
+            f"• <b>Remaining Balance:</b> <b>{res.balance_after} ⭐</b>"
+            "</blockquote>"
+        )
+        await send_with_flood_guard(
+            lambda: bot_ref.send_message(chat_id=target_user_id, text=user_notice),
+            scope="payout_notify",
+            chat_id=target_user_id,
+            max_wait_seconds=2.0,
+            retry_once=False,
+            suppress_errors=(TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter),
+        )
+
+
 @privileged_router.callback_query(F.data.startswith("adm:"))
 async def handle_admin_callback(
     callback: CallbackQuery,
     admin_repo: AdminRepository | None = None,
     user_repo: UserRepository | None = None,
+    referral_repo: ReferralRepository | None = None,
     redis_client: Redis | None = None,
     compat_registry: CompatibilityRegistry | None = None,
     circuit_breaker: ProviderCircuitBreaker | None = None,
@@ -764,6 +947,14 @@ async def handle_admin_callback(
         if admin_repo is not None:
             await admin_repo.record_audit_log(admin_user_id=uid, command="cb:providers")
         card = _render_providers_card(compat_registry, circuit_breaker)
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_text(card, reply_markup=_admin_menu_keyboard(paused))
+        await callback.answer()
+        return
+    elif action == "referrals":
+        if admin_repo is not None:
+            await admin_repo.record_audit_log(admin_user_id=uid, command="cb:referrals")
+        card = await _render_referrals_card(referral_repo)
         with contextlib.suppress(TelegramBadRequest):
             await callback.message.edit_text(card, reply_markup=_admin_menu_keyboard(paused))
         await callback.answer()

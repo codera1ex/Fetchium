@@ -35,6 +35,7 @@ from core.security.cookies import log_cookies_startup_status
 from database.repositories.admin_repo import AdminRepository
 from database.repositories.group_repo import GroupRepository
 from database.repositories.job_repo import JobRepository
+from database.repositories.referral_repo import ReferralRepository
 from database.repositories.user_repo import UserRepository
 from database.session import create_session_factory, create_warm_engine_from_settings
 
@@ -207,6 +208,7 @@ async def run_bot() -> None:
     session_factory = create_session_factory(engine)
     user_repo = UserRepository(session_factory)
     group_repo = GroupRepository(session_factory)
+    referral_repo = ReferralRepository(session_factory)
     job_repo = JobRepository(session_factory)
     admin_repo = AdminRepository(session_factory)
 
@@ -290,6 +292,7 @@ async def run_bot() -> None:
         admin_repo=admin_repo,
         user_repo=user_repo,
         group_repo=group_repo,
+        referral_repo=referral_repo,
         circuit_breaker=circuit_breaker,
         compat_registry=compat_registry,
         media_cache=media_cache,

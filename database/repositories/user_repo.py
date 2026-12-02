@@ -14,8 +14,14 @@ class UserRepository:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
-    async def upsert_user(self, telegram_user_id: int, username: str | None = None) -> User:
-        """Create or update a user's last_active_at timestamp."""
+    async def upsert_user(
+        self,
+        telegram_user_id: int,
+        username: str | None = None,
+        *,
+        first_name: str | None = None,
+    ) -> User:
+        """Create or update a user's profile fields and last_active_at timestamp."""
         async with self._session_factory() as session:
             user = await session.get(User, telegram_user_id)
             now = datetime.now(UTC)
@@ -23,12 +29,15 @@ class UserRepository:
                 user = User(
                     telegram_user_id=telegram_user_id,
                     username=username,
+                    first_name=first_name[:128] if first_name else None,
                     last_active_at=now,
                 )
                 session.add(user)
             else:
                 if username is not None:
                     user.username = username
+                if first_name is not None:
+                    user.first_name = first_name[:128]
                 user.last_active_at = now
             await session.commit()
             await session.refresh(user)

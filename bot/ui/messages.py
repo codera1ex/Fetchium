@@ -4,6 +4,12 @@ from html import escape
 
 from bot.services.job_facade import JobStatusSnapshot
 from core.contracts.media import DiscoveryResult, MediaItem
+from database.repositories.referral_repo import (
+    MIN_STAR_WITHDRAWAL,
+    REFERRAL_REWARD_STARS,
+    LeaderboardEntry,
+    ReferralUserSummary,
+)
 
 
 def format_duration(seconds: int | None) -> str:
@@ -153,3 +159,107 @@ def build_status_card(jobs: list[JobStatusSnapshot]) -> str:
         lines.append(f"• <b>{safe_title}</b> — <code>{escape(job.stage)}{pct}</code>")
     lines.append("</blockquote>")
     return "\n".join(lines)
+
+
+def build_refer_card(
+    *,
+    user_id: int,
+    referral_link: str | None,
+    star_balance: int,
+    referral_count: int,
+    rank: int | None = None,
+    reward_stars: int = REFERRAL_REWARD_STARS,
+    min_claim: int = MIN_STAR_WITHDRAWAL,
+    use_custom_emojis: bool = True,
+) -> str:
+    """Render a concise, dark-mode friendly /refer dashboard card."""
+    star = _tg_emoji("5368324170671202286", "⭐", enabled=use_custom_emojis)
+    remaining = max(0, min_claim - star_balance)
+    claim_status = (
+        "✅ Ready to claim — tap <b>Claim Reward</b> below!"
+        if remaining == 0
+        else (
+            f"Need <b>{remaining}</b> more ⭐ to reach the "
+            f"<code>{min_claim} ⭐</code> claim threshold."
+        )
+    )
+    rank_part = f" · Rank: <b>#{rank}</b>" if rank is not None else ""
+    link_block = (
+        f"<code>{escape(referral_link)}</code>"
+        if referral_link
+        else f"<code>ref_{user_id}</code> (bot username unavailable)"
+    )
+    return (
+        f"{star} <b>Refer &amp; Earn Telegram Stars</b>\n\n"
+        f"• <b>Your Invite Link:</b>\n{link_block}\n\n"
+        "<blockquote>"
+        f"• <b>Reward:</b> <code>+{reward_stars} Stars</code> per new user\n"
+        f"• <b>Min Claim:</b> <code>{min_claim} Stars</code>\n"
+        f"• <b>Referrals:</b> <b>{referral_count}</b>{rank_part}\n"
+        f"• <b>Star Balance:</b> <b>{star_balance} ⭐</b>"
+        "</blockquote>\n\n"
+        f"{claim_status}"
+    )
+
+
+def build_leaderboard_card(
+    entries: list[LeaderboardEntry],
+    *,
+    user_summary: ReferralUserSummary | None = None,
+    use_custom_emojis: bool = True,
+) -> str:
+    """Render the Top Referrers leaderboard card."""
+    trophy = _tg_emoji("5271604874419647061", "🏆", enabled=use_custom_emojis)
+    lines = [f"{trophy} <b>Top Referrers Leaderboard</b>", ""]
+    if not entries:
+        lines.append(
+            "<blockquote>No referrals recorded yet. Be the first on the board with "
+            "<code>/refer</code>!</blockquote>"
+        )
+    else:
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        lines.append("<blockquote>")
+        for item in entries[:10]:
+            prefix = medals.get(item.rank, f"<b>{item.rank}.</b>")
+            if item.username:
+                name_label = f"@{escape(item.username)}"
+            elif item.first_name:
+                name_label = escape(item.first_name[:32])
+            else:
+                name_label = f"User <code>{item.user_id}</code>"
+            lines.append(
+                f"{prefix} {name_label} — <b>{item.referral_count}</b> refs "
+                f"(<code>{item.star_balance} ⭐</code>)"
+            )
+        lines.append("</blockquote>")
+
+    if user_summary is not None:
+        rank_txt = f"#{user_summary.rank}" if user_summary.rank else "Unranked"
+        lines.append(
+            f"\n👤 <b>You:</b> <code>{rank_txt}</code> · "
+            f"<b>{user_summary.referral_count}</b> refs · <b>{user_summary.star_balance} ⭐</b>"
+        )
+    return "\n".join(lines)
+
+
+def build_claim_card(
+    *,
+    user_id: int,
+    star_balance: int,
+    min_claim: int = MIN_STAR_WITHDRAWAL,
+    admin_label: str | None = None,
+) -> str:
+    """Render payout claim instructions when user balance meets minimum threshold."""
+    contact_hint = (
+        f"Message <b>{escape(admin_label)}</b>" if admin_label else "Message the bot administrator"
+    )
+    return (
+        "🎁 <b>Claim Telegram Stars</b>\n\n"
+        "<blockquote>"
+        f"• <b>User ID:</b> <code>{user_id}</code>\n"
+        f"• <b>Eligible Balance:</b> <b>{star_balance} ⭐</b> "
+        f"(min <code>{min_claim} ⭐</code>)\n"
+        f"• {contact_hint} using the button below and share your User ID "
+        "to receive your Telegram Stars gift."
+        "</blockquote>"
+    )

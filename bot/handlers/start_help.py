@@ -1,7 +1,6 @@
 """/start, /help, group @mention welcome, menu navigation, and Force-Join handlers."""
 
 import contextlib
-import inspect
 import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -17,6 +16,7 @@ from aiogram.filters import (
     BaseFilter,
     ChatMemberUpdatedFilter,
     Command,
+    CommandObject,
     CommandStart,
 )
 from aiogram.types import (
@@ -28,6 +28,7 @@ from aiogram.types import (
 )
 from redis.asyncio import Redis
 
+from bot.handlers.referrals import router as referrals_router
 from bot.handlers.urls import extract_http_url
 from bot.keyboards.common import (
     build_help_keyboard,
@@ -35,6 +36,7 @@ from bot.keyboards.common import (
     build_platforms_keyboard,
     build_start_keyboard,
 )
+from bot.services.bot_identity import resolve_bot_username
 from bot.services.force_join import ForceJoinService
 from bot.services.telegram_retry import send_with_flood_guard
 from bot.ui.messages import (
@@ -46,13 +48,17 @@ from bot.ui.stickers import send_optional_sticker
 from core.config import Settings
 from core.metrics import record_daily_activity
 from database.repositories.group_repo import GroupRepository
+from database.repositories.referral_repo import (
+    ReferralOutcome,
+    ReferralRepository,
+    parse_referral_referrer_id,
+)
 from database.repositories.user_repo import UserRepository
 
 router = Router(name="start_help")
 
 _GROUP_CHAT_TYPES = frozenset({"group", "supergroup"})
 _WELCOME_BANNER_PATH = Path(__file__).resolve().parent.parent / "assets" / "welcome_banner.jpg"
-_BOT_USERNAME_CACHE: dict[int, str] = {}
 
 _LIMITS_MESSAGE = (
     "⚙️ <b>Service Limits &amp; Delivery</b>\n\n"
@@ -80,28 +86,7 @@ def _resolve_admin_alert_target(settings: Settings | None) -> int | None:
     return None
 
 
-async def _resolve_bot_username(bot: Bot | None) -> str | None:
-    """Dynamically resolve the bot's @username via bot.get_me() with per-instance cache."""
-    if bot is None:
-        return None
-    raw_id = getattr(bot, "id", None)
-    bot_key = raw_id if isinstance(raw_id, int) else None
-    if bot_key is not None and bot_key in _BOT_USERNAME_CACHE:
-        return _BOT_USERNAME_CACHE[bot_key]
-
-    get_me_fn = getattr(bot, "get_me", None)
-    if not callable(get_me_fn):
-        return None
-    with contextlib.suppress(Exception):
-        me_res = get_me_fn()
-        me = await me_res if inspect.isawaitable(me_res) else me_res
-        uname = getattr(me, "username", None)
-        if isinstance(uname, str) and uname.strip():
-            clean = uname.strip().lstrip("@")
-            if bot_key is not None:
-                _BOT_USERNAME_CACHE[bot_key] = clean
-            return clean
-    return None
+_resolve_bot_username = resolve_bot_username
 
 
 def _message_mentions_bot(message: Message, bot_username: str) -> bool:
@@ -258,18 +243,31 @@ async def _track_welcome_interaction(
     *,
     user_id: int | None,
     username: str | None,
+    first_name: str | None = None,
     chat_id: int,
     chat_type: str,
     chat_title: str | None,
     chat_username: str | None,
     user_repo: UserRepository | None,
     group_repo: GroupRepository | None,
+    referral_repo: ReferralRepository | None = None,
+    referrer_id: int | None = None,
     redis_client: Redis | None,
-) -> None:
+) -> ReferralOutcome | None:
     is_group = chat_type in _GROUP_CHAT_TYPES
-    if user_id is not None and user_repo is not None:
-        with contextlib.suppress(Exception):
-            await user_repo.upsert_user(user_id, username=username)
+    outcome: ReferralOutcome | None = None
+    if user_id is not None:
+        if referral_repo is not None:
+            with contextlib.suppress(Exception):
+                outcome = await referral_repo.register_start_and_apply_referral(
+                    referred_user_id=user_id,
+                    username=username,
+                    first_name=first_name,
+                    referrer_id=referrer_id,
+                )
+        elif user_repo is not None:
+            with contextlib.suppress(Exception):
+                await user_repo.upsert_user(user_id, username=username)
     if is_group and group_repo is not None:
         with contextlib.suppress(Exception):
             await group_repo.upsert_group(
@@ -285,6 +283,34 @@ async def _track_welcome_interaction(
         user_id=user_id,
         chat_id=chat_id,
         is_group=is_group,
+    )
+    return outcome
+
+
+async def _notify_referrer_credit(
+    *,
+    bot: Bot | None,
+    outcome: ReferralOutcome | None,
+) -> None:
+    if bot is None or outcome is None or not outcome.credited or outcome.referrer_id is None:
+        return
+    referrer_id = outcome.referrer_id
+    notify_text = (
+        "🎉 <b>New Referral Credited!</b>\n\n"
+        "<blockquote>"
+        f"• <b>Earned:</b> <code>+{outcome.stars_awarded} ⭐</code>\n"
+        f"• <b>Total Referrals:</b> <b>{outcome.new_referrer_count or 0}</b>\n"
+        f"• <b>Star Balance:</b> <b>{outcome.new_referrer_balance or 0} ⭐</b>"
+        "</blockquote>\n\n"
+        "Use <code>/refer</code> to check your balance or claim Stars."
+    )
+    await send_with_flood_guard(
+        lambda: bot.send_message(chat_id=referrer_id, text=notify_text),
+        scope="referral_notify",
+        chat_id=referrer_id,
+        max_wait_seconds=2.0,
+        retry_once=False,
+        suppress_errors=(TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter),
     )
 
 
@@ -323,29 +349,38 @@ async def _dispatch_welcome_response(
 @router.message(CommandStart())
 async def handle_start(
     message: Message,
+    command: CommandObject | None = None,
     settings: Settings | None = None,
     user_repo: UserRepository | None = None,
     group_repo: GroupRepository | None = None,
+    referral_repo: ReferralRepository | None = None,
     redis_client: Redis | None = None,
 ) -> None:
-    """Handle /start in DMs or groups, register user/group, and send banner with caption."""
+    """Handle /start in DMs or groups, apply new-user referrals, and send welcome card."""
     user = message.from_user
     first_name = user.first_name if user else None
     username = user.username if user else None
     chat_type = str(getattr(message.chat, "type", "")).lower()
     is_group = chat_type in _GROUP_CHAT_TYPES
 
-    await _track_welcome_interaction(
+    raw_ref = (command.args if command is not None else None) or getattr(message, "text", None)
+    referrer_id = parse_referral_referrer_id(raw_ref)
+
+    outcome = await _track_welcome_interaction(
         user_id=user.id if user is not None else None,
         username=username,
+        first_name=first_name,
         chat_id=message.chat.id,
         chat_type=chat_type,
         chat_title=getattr(message.chat, "title", None),
         chat_username=getattr(message.chat, "username", None),
         user_repo=user_repo,
         group_repo=group_repo,
+        referral_repo=referral_repo,
+        referrer_id=referrer_id,
         redis_client=redis_client,
     )
+    await _notify_referrer_credit(bot=getattr(message, "bot", None), outcome=outcome)
 
     alert_chat_id = _resolve_admin_alert_target(settings)
     if user is not None and alert_chat_id is not None and message.bot is not None:
@@ -566,3 +601,6 @@ async def handle_menu_callback(callback: CallbackQuery) -> None:
                 break
             continue
     await callback.answer()
+
+
+router.include_router(referrals_router)

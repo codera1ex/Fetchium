@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     # Admin Control Center
     admin_user_ids: AdminIdList = Field(default_factory=list)
     admin_alert_chat_id: int | None = None
+    admin_contact_username: str | None = None
 
     # Force-Join Channel Gate & Optional Stickers
     force_join_channel_id: str | None = None
@@ -132,6 +133,7 @@ class Settings(BaseSettings):
         "telegram_api_hash",
         "mtproto_dump_chat_id",
         "admin_alert_chat_id",
+        "admin_contact_username",
         "force_join_channel_id",
         "force_join_channel_url",
         "sticker_welcome_id",
