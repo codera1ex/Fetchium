@@ -42,6 +42,7 @@ def create_dispatcher(
     force_join_service: ForceJoinService | None = None,
     settings: Settings | None = None,
     bot_started_at: float | None = None,
+    bot_username: str | None = None,
 ) -> Dispatcher:
     """Create and configure the aiogram Dispatcher with all UI, inline, and admin routers."""
     storage = RedisStorage(redis=redis_client) if redis_client is not None else MemoryStorage()
@@ -65,6 +66,7 @@ def create_dispatcher(
         force_join_service=force_join_service,
         settings=settings,
         bot_started_at=bot_started_at,
+        bot_username=bot_username,
     )
     ban_middleware = BanCheckMiddleware()
     dp.message.outer_middleware(ban_middleware)

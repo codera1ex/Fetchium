@@ -618,6 +618,55 @@ class OrchestratorJobService:
         skip_rate_limit: bool = False,
     ) -> str:
         """Skip pre-download discovery/DB waits and enqueue single-pass download directly."""
+        return await self._enqueue_direct_task(
+            user_id=user_id,
+            chat_id=chat_id,
+            status_message_id=status_message_id,
+            url=url,
+            prefer_audio=prefer_audio,
+            format_signature=format_signature,
+            skip_rate_limit=skip_rate_limit,
+            supersede=True,
+        )
+
+    async def enqueue_inline_download(
+        self,
+        *,
+        user_id: int,
+        dump_chat_id: int,
+        inline_message_id: str,
+        url: str,
+        prefer_audio: bool = False,
+        format_signature: str | None = None,
+    ) -> str:
+        """Enqueue a background download for an uncached InlineQuery ChosenInlineResult."""
+        return await self._enqueue_direct_task(
+            user_id=user_id,
+            chat_id=dump_chat_id,
+            status_message_id=0,
+            url=url,
+            prefer_audio=prefer_audio,
+            format_signature=format_signature,
+            skip_rate_limit=False,
+            supersede=False,
+            inline_message_id=inline_message_id,
+            inline_dump_chat_id=dump_chat_id,
+        )
+
+    async def _enqueue_direct_task(
+        self,
+        *,
+        user_id: int,
+        chat_id: int,
+        status_message_id: int,
+        url: str,
+        prefer_audio: bool = False,
+        format_signature: str | None = None,
+        skip_rate_limit: bool = False,
+        supersede: bool = True,
+        inline_message_id: str | None = None,
+        inline_dump_chat_id: int | None = None,
+    ) -> str:
         await self._ensure_user_not_banned(user_id)
         await self._check_rate_limit_and_backpressure(
             user_id,
@@ -656,7 +705,8 @@ class OrchestratorJobService:
             with contextlib.suppress(ValueError):
                 target_hash = normalize_url(target_url).url_hash
 
-        await self.supersede_user_jobs(user_id=user_id)
+        if supersede:
+            await self.supersede_user_jobs(user_id=user_id)
 
         job_uuid = uuid4()
         job_id = str(job_uuid)
@@ -713,6 +763,8 @@ class OrchestratorJobService:
                     url_hash=target_hash,
                     prefer_audio=prefer_audio,
                     cache_hit=redir_hit,
+                    inline_message_id=inline_message_id,
+                    inline_dump_chat_id=inline_dump_chat_id,
                 )
             )
         except Exception:
@@ -735,6 +787,7 @@ class OrchestratorJobService:
             redirect_ms=redirect_ms,
             cache_hit=redir_hit,
             db_ms=0.0,
+            inline=bool(inline_message_id),
         )
         return job_id
 

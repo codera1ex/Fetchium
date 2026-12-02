@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     telegram_api_hash: SecretStr | None = None
     mtproto_session_name: str = "mediasaveo_mtproto"
     mtproto_dump_chat_id: int | None = None
+    inline_dump_chat_id: int | None = None
 
     # Admin Control Center
     admin_user_ids: AdminIdList = Field(default_factory=list)
@@ -137,6 +138,7 @@ class Settings(BaseSettings):
         "telegram_api_id",
         "telegram_api_hash",
         "mtproto_dump_chat_id",
+        "inline_dump_chat_id",
         "admin_alert_chat_id",
         "admin_contact_username",
         "backup_chat_id",

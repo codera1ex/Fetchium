@@ -8,16 +8,26 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
+from aiogram.types import (
+    InputMediaAudio,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
+)
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from redis.asyncio import Redis
 
 from bot.dispatcher import create_dispatcher
+from bot.handlers.inline import build_inline_fallback_markup
+from bot.services.bot_identity import resolve_bot_username
 from bot.services.force_join import ForceJoinService
 from bot.services.orchestrator import OrchestratorJobService
 from bot.ui.messages import build_error_card
 from bot.ui.stickers import send_optional_sticker
+from core.cache.media_cache import TwoTierMediaCache
 from core.config import Settings, get_settings
+from core.contracts.media import OutputKind
 from core.logging import configure_logging, get_logger
 from core.providers.compatibility_registry import CompatibilityRegistry
 from core.providers.direct_media_adapter import DirectMediaAdapter
@@ -36,11 +46,65 @@ from core.queue.redis_client import close_redis_client, get_redis_client_from_se
 from core.runtime import install_shutdown_signals
 from core.security.cookies import log_cookies_startup_status
 from database.repositories.admin_repo import AdminRepository
+from database.repositories.cache_repo import MediaCacheRepository
 from database.repositories.group_repo import GroupRepository
 from database.repositories.job_repo import JobRepository
 from database.repositories.referral_repo import ReferralRepository
 from database.repositories.user_repo import UserRepository
 from database.session import create_session_factory, create_warm_engine_from_settings
+
+
+async def _finalize_inline_event(
+    *,
+    bot: Bot,
+    event: ProgressEvent,
+    bot_username: str | None,
+) -> None:
+    if not event.inline_message_id:
+        return
+    fallback_markup = build_inline_fallback_markup(bot_username)
+    caption = f"<b>{escape(event.title[:200])}</b>" if event.title else None
+    if event.stage == "Completed" and event.telegram_file_id:
+        media: InputMediaVideo | InputMediaPhoto | InputMediaAudio | InputMediaDocument
+        if event.media_type == OutputKind.IMAGE.value:
+            media = InputMediaPhoto(media=event.telegram_file_id, caption=caption)
+        elif event.media_type in {OutputKind.AUDIO_MP3.value, OutputKind.AUDIO_M4A.value}:
+            media = InputMediaAudio(media=event.telegram_file_id, caption=caption)
+        elif event.media_type == OutputKind.DOCUMENT.value:
+            media = InputMediaDocument(media=event.telegram_file_id, caption=caption)
+        else:
+            media = InputMediaVideo(
+                media=event.telegram_file_id,
+                caption=caption,
+                supports_streaming=True,
+            )
+        try:
+            await bot.edit_message_media(
+                inline_message_id=event.inline_message_id,
+                media=media,
+                reply_markup=None,
+            )
+            return
+        except (TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter):
+            pass
+
+    if event.bot_api_too_large or event.stage == "InlineTooLarge":
+        fallback_text = (
+            "📦 <b>File Larger Than 50 MB</b>\n"
+            "<blockquote>Telegram inline messages only support files up to 50 MB. "
+            "Tap below to download it directly in chat.</blockquote>"
+        )
+    else:
+        fallback_text = build_error_card(
+            event.detail or "Could not deliver this media inline. Tap below to try in DM."
+        )
+
+    with contextlib.suppress(TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter):
+        await bot.edit_message_text(
+            inline_message_id=event.inline_message_id,
+            text=fallback_text,
+            reply_markup=fallback_markup,
+        )
 
 
 async def _progress_listener(
@@ -49,6 +113,7 @@ async def _progress_listener(
     redis_client: Redis,
     min_interval_seconds: float = 3.0,
     success_sticker_id: str | None = None,
+    bot_username: str | None = None,
 ) -> None:
     """Subscribe to worker ProgressEvents and finalize status messages on completion/failure."""
     _ = min_interval_seconds
@@ -63,6 +128,13 @@ async def _progress_listener(
                 event = ProgressEvent.model_validate_json(str(message["data"]))
                 if not event.completed:
                     # Keep the static "Please wait" message untouched (no intermediate edits).
+                    continue
+                if event.inline_message_id:
+                    await _finalize_inline_event(
+                        bot=bot,
+                        event=event,
+                        bot_username=bot_username,
+                    )
                     continue
                 if event.stage == "Completed":
                     with contextlib.suppress(
@@ -196,12 +268,17 @@ async def run_bot() -> None:
     referral_repo = ReferralRepository(session_factory)
     job_repo = JobRepository(session_factory)
     admin_repo = AdminRepository(session_factory)
+    cache_repo = MediaCacheRepository(session_factory)
 
     redis_client = get_redis_client_from_settings(settings)
     set_redirect_cache_redis(redis_client)
     queue = RedisJobQueue(redis_client)
     bot_started_at = await queue.record_runtime_startup("bot")
-    media_cache = None
+    media_cache = TwoTierMediaCache(
+        redis_client=redis_client,
+        repo=cache_repo,
+        ttl_seconds=settings.media_cache_ttl_days * 86_400,
+    )
     compat_registry = CompatibilityRegistry.load_from_manifests()
     circuit_breaker = ProviderCircuitBreaker()
 
@@ -272,6 +349,7 @@ async def run_bot() -> None:
         token=settings.bot_token.get_secret_value(),
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    bot_username = await resolve_bot_username(bot)
     dp = create_dispatcher(
         redis_client=redis_client,
         job_service=job_service,
@@ -286,6 +364,7 @@ async def run_bot() -> None:
         force_join_service=force_join_service,
         settings=settings,
         bot_started_at=bot_started_at,
+        bot_username=bot_username,
     )
     listener_task = asyncio.create_task(
         _progress_listener(
@@ -293,6 +372,7 @@ async def run_bot() -> None:
             redis_client=redis_client,
             min_interval_seconds=settings.progress_edit_interval_seconds,
             success_sticker_id=settings.sticker_success_id,
+            bot_username=bot_username,
         )
     )
 

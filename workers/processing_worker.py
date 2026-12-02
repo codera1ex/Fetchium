@@ -208,6 +208,9 @@ async def process_media_task(
         percent: float | None = None,
         detail: str | None = None,
         completed: bool = False,
+        telegram_file_id: str | None = None,
+        media_type: str | None = None,
+        bot_api_too_large: bool = False,
     ) -> None:
         nonlocal last_emit_at, last_emit_stage
         now = time.monotonic()
@@ -224,6 +227,10 @@ async def process_media_task(
             percent=percent,
             detail=detail,
             completed=completed,
+            inline_message_id=task.inline_message_id if completed else None,
+            telegram_file_id=telegram_file_id,
+            media_type=media_type,
+            bot_api_too_large=bot_api_too_large,
         )
         if completed:
             await queue.publish_progress(event)
@@ -414,6 +421,32 @@ async def process_media_task(
         async def _try_deliver_cached_with_companion(fmt: MediaFormat) -> bool:
             if not job_url_hash:
                 return False
+            if task.inline_message_id:
+                cache_obj = getattr(delivery_router, "_cache", None)
+                if cache_obj is None or is_cache_bypass_url(cache_source_url):
+                    return False
+                cached_entry = await cache_obj.get(
+                    url_hash=job_url_hash,
+                    format_signature=fmt.format_signature,
+                )
+                if cached_entry is None:
+                    return False
+                await record_daily_download(
+                    getattr(queue, "_redis", None),
+                    success=True,
+                    cache_hit=True,
+                    is_group=False,
+                )
+                await _purge_job_records()
+                await _emit(
+                    "Completed",
+                    title=item_title,
+                    percent=100.0,
+                    completed=True,
+                    telegram_file_id=cached_entry.telegram_file_id,
+                    media_type=cached_entry.media_type,
+                )
+                return True
             t_cache_up = time.perf_counter()
             cached_res = await delivery_router.try_deliver_cached(
                 chat_id=task.chat_id,
@@ -779,7 +812,7 @@ async def process_media_task(
 
                 _spawn_bg(_mark_uploading_bg(processed.file_size_bytes))
 
-            if bot is not None:
+            if bot is not None and not task.inline_message_id:
                 with contextlib.suppress(Exception):
                     action_kind = (
                         "upload_audio"
@@ -793,10 +826,27 @@ async def process_media_task(
                     _spawn_bg(bot.send_chat_action(chat_id=task.chat_id, action=action_kind))
             await _emit("Uploading", title=item_title, percent=0.0)
 
+            if task.inline_message_id:
+                bot_api_limit = int(getattr(delivery_router, "_bot_api_max_bytes", 51_380_224))
+                if processed.file_size_bytes > bot_api_limit:
+                    await _purge_job_records()
+                    await _emit(
+                        "InlineTooLarge",
+                        title=item_title,
+                        detail=(
+                            "This file exceeds the 50 MB Telegram Bot API inline limit. "
+                            "Open the bot to download it directly."
+                        ),
+                        completed=True,
+                        bot_api_too_large=True,
+                    )
+                    return
+
             post_reply_markup: InlineKeyboardMarkup | None = None
             redis_conn = getattr(queue, "_redis", None)
             if (
                 task.direct_mode
+                and not task.inline_message_id
                 and adapter.provider_id != "terabox"
                 and processed.output_kind == OutputKind.VIDEO_MP4
                 and not selected_fmt.is_audio_only
@@ -818,8 +868,13 @@ async def process_media_task(
                 await _emit("Uploading", title=item_title, percent=pct)
 
             t_upload = time.perf_counter()
+            target_chat_id = (
+                task.inline_dump_chat_id
+                if task.inline_message_id and task.inline_dump_chat_id is not None
+                else task.chat_id
+            )
             deliver_kwargs: dict[str, Any] = {
-                "chat_id": task.chat_id,
+                "chat_id": target_chat_id,
                 "url_hash": job_url_hash or task.job_id,
                 "format_signature": selected_fmt.format_signature,
                 "output": processed,
@@ -837,6 +892,7 @@ async def process_media_task(
             # In direct_mode, "🎵 Audio (MP3)" button below the video handles on-demand audio.
             if (
                 not task.direct_mode
+                and not task.inline_message_id
                 and selected_fmt.output_kind == OutputKind.VIDEO_MP4
                 and not selected_fmt.is_audio_only
             ):
@@ -886,13 +942,14 @@ async def process_media_task(
                         upload_ms += (time.perf_counter() - t_comp_up) * 1000.0
                         delivered_msg_ids.extend(audio_res.delivered_message_ids)
 
-        await _schedule_safety_autodelete()
+        if not task.inline_message_id:
+            await _schedule_safety_autodelete()
         redis_conn = getattr(queue, "_redis", None)
         await record_daily_download(
             redis_conn,
             success=True,
             cache_hit=used_cache_hit,
-            is_group=task.chat_id < 0,
+            is_group=bool(not task.inline_message_id and task.chat_id < 0),
         )
         if not used_cache_hit and processed.file_size_bytes > 0 and download_ms > 0:
             await record_transfer_speed(
@@ -900,11 +957,18 @@ async def process_media_task(
                 bytes_count=processed.file_size_bytes,
                 duration_ms=download_ms,
             )
-        if task.chat_id < 0 and group_repo is not None:
+        if not task.inline_message_id and task.chat_id < 0 and group_repo is not None:
             with contextlib.suppress(Exception):
                 await group_repo.record_group_download(task.chat_id)
         await _purge_job_records()
-        await _emit("Completed", title=item_title, percent=100.0, completed=True)
+        await _emit(
+            "Completed",
+            title=item_title,
+            percent=100.0,
+            completed=True,
+            telegram_file_id=delivery_res.telegram_file_id if task.inline_message_id else None,
+            media_type=processed.output_kind.value if task.inline_message_id else None,
+        )
         exec_ms = round((time.perf_counter() - pipeline_started) * 1000.0, 2)
         rounded_db_ms = round(db_ms, 2)
         rounded_dl_ms = round(download_ms, 2)

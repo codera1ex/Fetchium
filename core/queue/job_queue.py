@@ -140,6 +140,8 @@ class ProcessingTask(BaseModel):
     url_hash: str | None = None
     prefer_audio: bool = False
     cache_hit: bool = False
+    inline_message_id: str | None = None
+    inline_dump_chat_id: int | None = None
 
 
 class ProgressEvent(BaseModel):
@@ -153,6 +155,10 @@ class ProgressEvent(BaseModel):
     percent: float | None = None
     detail: str | None = None
     completed: bool = False
+    inline_message_id: str | None = None
+    telegram_file_id: str | None = None
+    media_type: str | None = None
+    bot_api_too_large: bool = False
 
 
 class RedisJobQueue:
