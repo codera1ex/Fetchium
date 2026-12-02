@@ -4,17 +4,27 @@ import asyncio
 import contextlib
 import inspect
 import secrets
+import tempfile
+from datetime import UTC, datetime
 from html import escape
+from pathlib import Path
 from typing import Any
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from redis.asyncio import Redis
 
 from bot.middlewares.auth_admin import AdminOnlyFilter, is_admin_user
 from bot.middlewares.maintenance import is_bot_paused, set_bot_paused
+from bot.services.groups_export import build_groups_excel_workbook
 from bot.services.system_telemetry import (
     ProxyHealthSnapshot,
     SystemTelemetrySnapshot,
@@ -107,6 +117,23 @@ def _admin_menu_keyboard(paused: bool) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="⭐ Referrals & Stars", callback_data="adm:referrals"),
+            ],
+        ]
+    )
+
+
+def _groups_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📊 Export Groups (Excel)",
+                    callback_data="adm:groups_export",
+                )
+            ],
+            [
+                InlineKeyboardButton(text="🔄 Refresh", callback_data="adm:groups"),
+                InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats"),
             ],
         ]
     )
@@ -329,11 +356,11 @@ async def _render_groups_card(
     if admin_repo is not None:
         list_groups_fn = getattr(admin_repo, "list_top_groups", None)
         if callable(list_groups_fn):
-            res = list_groups_fn(limit=5)
-            top_groups = await res if inspect.isawaitable(res) else []
+            res = list_groups_fn(limit=4)
+            top_groups = list(await res) if inspect.isawaitable(res) else []
             if top_groups:
-                lines.append("\n<b>Top Active Groups</b>\n<blockquote>")
-                for grp in top_groups:
+                lines.append("\n<b>Top 4 Active Groups</b>\n<blockquote>")
+                for grp in top_groups[:4]:
                     title = escape(
                         str(getattr(grp, "title", None) or getattr(grp, "telegram_chat_id", ""))
                     )
@@ -940,8 +967,37 @@ async def handle_admin_callback(
             bot_started_at=bot_started_at,
         )
         with contextlib.suppress(TelegramBadRequest):
-            await callback.message.edit_text(card, reply_markup=_admin_menu_keyboard(paused))
+            await callback.message.edit_text(card, reply_markup=_groups_menu_keyboard())
         await callback.answer()
+        return
+    elif action == "groups_export":
+        if admin_repo is None:
+            await callback.answer("Group database repository is unavailable.", show_alert=True)
+            return
+        list_all_fn = getattr(admin_repo, "list_all_groups", None)
+        all_groups = list(await list_all_fn()) if callable(list_all_fn) else []
+        await admin_repo.record_audit_log(
+            admin_user_id=uid,
+            command="cb:groups_export",
+            payload={"group_count": len(all_groups)},
+        )
+        await callback.answer("Generating Excel export...")
+        stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        with tempfile.TemporaryDirectory(prefix="ms_groups_") as tmp_dir:
+            export_path = Path(tmp_dir) / f"mediasaveo_groups_{stamp}.xlsx"
+            try:
+                build_groups_excel_workbook(all_groups, export_path)
+                doc = FSInputFile(export_path, filename=export_path.name)
+                await callback.message.answer_document(
+                    document=doc,
+                    caption=(
+                        f"📊 <b>Telegram Groups Export</b>\n"
+                        f"• Total Groups: <b>{len(all_groups)}</b>\n"
+                        f"• Generated: <code>{stamp} UTC</code>"
+                    ),
+                )
+            finally:
+                export_path.unlink(missing_ok=True)
         return
     elif action == "providers":
         if admin_repo is not None:

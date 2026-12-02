@@ -227,6 +227,8 @@ class _FakeSessionFactory:
 
 
 def test_parse_referral_payload_and_schema_constraints() -> None:
+    assert REFERRAL_REWARD_STARS == 2
+    assert MIN_STAR_WITHDRAWAL == 15
     assert parse_referral_referrer_id("ref_123456") == 123456
     assert parse_referral_referrer_id("/start ref_98765") == 98765
     assert parse_referral_referrer_id("/start@MediaSaveoBot ref_42") == 42
@@ -306,8 +308,8 @@ async def test_referral_repository_anti_abuse_atomic_credits_deductions_and_lead
     assert db_state.users[200].star_balance == 0
     assert len(db_state.referrals) == 1
 
-    # Invite 7 more unique users for Alice -> 8 referrals = 16 Stars (>= 15 min withdrawal)
-    for uid in range(302, 309):
+    # Invite 11 more unique users for Alice -> 12 referrals = 24 Stars (uncapped past 15 min)
+    for uid in range(302, 313):
         res = await repo.register_start_and_apply_referral(
             referred_user_id=uid,
             username=f"u{uid}",
@@ -325,15 +327,15 @@ async def test_referral_repository_anti_abuse_atomic_credits_deductions_and_lead
         )
         assert res.credited is True
 
-    # Verify Leaderboard Ordering (Alice #1 with 8 refs / 16 ⭐, Bob #2 with 2 refs / 4 ⭐)
+    # Verify Leaderboard Ordering (Alice #1 with 12 refs / 24 ⭐, Bob #2 with 2 refs / 4 ⭐)
     lb = await repo.list_top_referrers(limit=10)
     assert len(lb) == 2
-    assert lb[0].user_id == 100 and lb[0].rank == 1 and lb[0].referral_count == 8
+    assert lb[0].user_id == 100 and lb[0].rank == 1 and lb[0].referral_count == 12
     assert lb[1].user_id == 200 and lb[1].rank == 2 and lb[1].referral_count == 2
 
     alice_summary = await repo.get_user_summary(100)
-    assert alice_summary.star_balance == 16
-    assert alice_summary.referral_count == 8
+    assert alice_summary.star_balance == 24
+    assert alice_summary.referral_count == 12
     assert alice_summary.rank == 1
 
     # 4. Atomic Admin Deduction + Idempotency + Insufficient Balance Guard
@@ -364,9 +366,9 @@ async def test_referral_repository_anti_abuse_atomic_credits_deductions_and_lead
         note="Telegram Stars gift sent",
     )
     assert deduct_res.applied is True
-    assert deduct_res.balance_before == 16
-    assert deduct_res.balance_after == 1
-    assert db_state.users[100].star_balance == 1
+    assert deduct_res.balance_before == 24
+    assert deduct_res.balance_after == 9
+    assert db_state.users[100].star_balance == 9
 
     # Idempotent replay with same key must NOT deduct twice
     replay_res = await repo.deduct_stars(
@@ -377,13 +379,13 @@ async def test_referral_repository_anti_abuse_atomic_credits_deductions_and_lead
     )
     assert replay_res.applied is False
     assert replay_res.status == "duplicate_idempotent"
-    assert db_state.users[100].star_balance == 1
+    assert db_state.users[100].star_balance == 9
 
     overview = await repo.get_referral_overview()
-    assert overview["total_referrals"] == 10
-    assert overview["total_stars_issued"] == 20
+    assert overview["total_referrals"] == 14
+    assert overview["total_stars_issued"] == 28
     assert overview["total_stars_redeemed"] == 15
-    assert overview["outstanding_stars"] == 5
+    assert overview["outstanding_stars"] == 13
     assert overview["eligible_claimants"] == 0
 
 
@@ -425,13 +427,39 @@ async def test_referral_handlers_deep_link_claim_leaderboard_and_admin_deduct() 
         referral_repo=repo,
     )
     msg_new.answer_photo.assert_awaited_once()
+    new_user_caption = msg_new.answer_photo.call_args.kwargs["caption"]
+    assert "You were referred by" in new_user_caption
+    assert "Alice (@alice)" in new_user_caption
+    assert "<code>100</code>" in new_user_caption
     assert db_state.users[100].star_balance == 2
+
+    # Second referral notifies referrer with Name, ID, +2 Stars & balance
+    bot.send_message = AsyncMock()
+    msg_new2 = MagicMock(spec=Message)
+    msg_new2.from_user = SimpleNamespace(id=502, first_name="Nova", username="nova_u")
+    msg_new2.chat = SimpleNamespace(id=502, type="private", title=None, username="nova_u")
+    msg_new2.text = "/start ref_100"
+    msg_new2.bot = bot
+    msg_new2.answer = AsyncMock()
+    msg_new2.answer_photo = AsyncMock()
+    await handle_start(
+        msg_new2,
+        command=CommandObject(prefix="/", command="start", args="ref_100"),
+        referral_repo=repo,
+    )
+    bot.send_message.assert_awaited_once()
+    ref_notify_html = bot.send_message.call_args.kwargs["text"]
+    assert bot.send_message.call_args.kwargs["chat_id"] == 100
+    assert "Nova (@nova_u)" in ref_notify_html
+    assert "<code>502</code>" in ref_notify_html
+    assert "+2 Stars" in ref_notify_html
+    assert "4 Stars" in ref_notify_html
 
     # /start inline keyboard contains Refer & Earn button
     start_kb = build_start_keyboard()
     assert any(btn.callback_data == "menu:refer" for row in start_kb.inline_keyboard for btn in row)
 
-    # /refer shows user link, balance, Share, Top Referrers, and Claim Reward
+    # /refer shows user link, balance (no x/15 cap), Share, Top Referrers, and Claim Reward
     refer_msg = MagicMock(spec=Message)
     refer_msg.from_user = SimpleNamespace(id=100, first_name="Alice", username="alice")
     refer_msg.bot = bot
@@ -439,9 +467,10 @@ async def test_referral_handlers_deep_link_claim_leaderboard_and_admin_deduct() 
     await handle_refer_command(refer_msg, referral_repo=repo)
     refer_text = refer_msg.answer.call_args.kwargs["text"]
     assert "https://t.me/MediaSaveoBot?start=ref_100" in refer_text
-    assert "<b>2 ⭐</b>" in refer_text
+    assert "<b>4 Stars</b>" in refer_text
+    assert "/15" not in refer_text
 
-    # Claim below 15 Stars triggers helpful alert
+    # Claim below 15 Stars triggers helpful alert without x/15 cap wording
     cb = MagicMock(spec=CallbackQuery)
     cb.from_user = SimpleNamespace(id=100, first_name="Alice", username="alice")
     cb.bot = bot
@@ -452,12 +481,19 @@ async def test_referral_handlers_deep_link_claim_leaderboard_and_admin_deduct() 
 
     cb.data = "ref:claim"
     await handle_refer_callback(cb, referral_repo=repo)
-    assert "13 more ⭐" in cb.answer.call_args.args[0]
+    alert_text = cb.answer.call_args.args[0]
+    assert "11 more Stars" in alert_text
+    assert "/15" not in alert_text
     assert cb.answer.call_args.kwargs["show_alert"] is True
 
-    # Grant enough balance (>= 15 ⭐) and verify claim directs to admin DM
-    for uid in range(502, 510):
+    # Accumulate past 15 Stars (12 referrals = 24 Stars) and verify uncapped UI
+    for uid in range(503, 513):
         await repo.register_start_and_apply_referral(referred_user_id=uid, referrer_id=100)
+    await handle_refer_command(refer_msg, referral_repo=repo)
+    uncapped_refer_text = refer_msg.answer.call_args.kwargs["text"]
+    assert "Ready to Claim (<b>24 Stars</b> available)" in uncapped_refer_text
+    assert "/15" not in uncapped_refer_text
+
     settings = SimpleNamespace(
         admin_user_ids=[999],
         admin_contact_username=None,
@@ -472,6 +508,7 @@ async def test_referral_handlers_deep_link_claim_leaderboard_and_admin_deduct() 
     claim_html = cb.message.edit_text.call_args.kwargs["text"]
     claim_kb = cb.message.edit_text.call_args.kwargs["reply_markup"]
     assert "SaveoOwner" in claim_html
+    assert "<b>24 Stars</b>" in claim_html
     assert claim_kb.inline_keyboard[0][0].url == "https://t.me/SaveoOwner"
 
     # Leaderboard callback renders ranked users
@@ -480,12 +517,12 @@ async def test_referral_handlers_deep_link_claim_leaderboard_and_admin_deduct() 
     lb_html = cb.message.edit_text.call_args.kwargs["text"]
     assert "Top Referrers Leaderboard" in lb_html
     assert "@alice" in lb_html
-    assert f"<b>{MIN_STAR_WITHDRAWAL - 15 + 9}</b> refs" in lb_html
+    assert "<b>12</b> refs" in lb_html
 
     # Keyboard builder sanity: Share + Leaderboard + Claim fit cleanly
     r_kb = build_refer_keyboard(
         referral_link="https://t.me/MediaSaveoBot?start=ref_100",
-        star_balance=18,
+        star_balance=24,
     )
     assert "t.me/share/url" in (r_kb.inline_keyboard[0][0].url or "")
 
@@ -504,7 +541,7 @@ async def test_referral_handlers_deep_link_claim_leaderboard_and_admin_deduct() 
         admin_user_ids=[999],
     )
     non_admin.answer.assert_not_awaited()
-    assert db_state.users[100].star_balance == 18
+    assert db_state.users[100].star_balance == 24
 
     admin_repo = MagicMock()
     admin_repo.record_audit_log = AsyncMock()
@@ -523,8 +560,8 @@ async def test_referral_handlers_deep_link_claim_leaderboard_and_admin_deduct() 
         admin_user_ids=[999],
     )
     deduct_html = admin_msg.answer.call_args.args[0]
-    assert "<code>18 ⭐</code> → <b>3 ⭐</b>" in deduct_html
-    assert db_state.users[100].star_balance == 3
+    assert "<code>24 ⭐</code> → <b>9 ⭐</b>" in deduct_html
+    assert db_state.users[100].star_balance == 9
     admin_repo.record_audit_log.assert_awaited()
 
     await handle_admin_referrals(

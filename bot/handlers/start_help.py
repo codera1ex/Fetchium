@@ -287,6 +287,22 @@ async def _track_welcome_interaction(
     return outcome
 
 
+def _format_person_label(
+    name: str | None,
+    username: str | None,
+    user_id: int,
+) -> str:
+    clean_name = escape(name.strip()) if name and name.strip() else None
+    clean_user = escape(username.strip().lstrip("@")) if username and username.strip() else None
+    if clean_name and clean_user:
+        return f"{clean_name} (@{clean_user})"
+    if clean_name:
+        return clean_name
+    if clean_user:
+        return f"@{clean_user}"
+    return f"User {user_id}"
+
+
 async def _notify_referrer_credit(
     *,
     bot: Bot | None,
@@ -295,12 +311,28 @@ async def _notify_referrer_credit(
     if bot is None or outcome is None or not outcome.credited or outcome.referrer_id is None:
         return
     referrer_id = outcome.referrer_id
+    referred_who = (
+        _format_person_label(
+            outcome.referred_name,
+            outcome.referred_username,
+            outcome.referred_user_id,
+        )
+        if outcome.referred_user_id is not None
+        else None
+    )
+    referred_line = (
+        f"• <b>New User:</b> {referred_who} (ID: <code>{outcome.referred_user_id}</code>)\n"
+        if referred_who is not None and outcome.referred_user_id is not None
+        else ""
+    )
     notify_text = (
         "🎉 <b>New Referral Credited!</b>\n\n"
         "<blockquote>"
-        f"• <b>Earned:</b> <code>+{outcome.stars_awarded} ⭐</code>\n"
+        f"{referred_line}"
+        f"• <b>Reward Added:</b> <code>+{outcome.stars_awarded} Stars</code>\n"
         f"• <b>Total Referrals:</b> <b>{outcome.new_referrer_count or 0}</b>\n"
-        f"• <b>Star Balance:</b> <b>{outcome.new_referrer_balance or 0} ⭐</b>"
+        f"• <b>Star Balance:</b> <b>{outcome.new_referrer_balance or 0} Stars</b> "
+        f"(<b>{outcome.new_referrer_balance or 0} ⭐</b>)"
         "</blockquote>\n\n"
         "Use <code>/refer</code> to check your balance or claim Stars."
     )
@@ -319,12 +351,21 @@ async def _dispatch_welcome_response(
     chat_id: int,
     greeting_name: str | None,
     is_group: bool,
+    referral_confirmation: str | None = None,
     message: Message | None = None,
     bot: Bot | None = None,
 ) -> None:
     bot_username = await _resolve_bot_username(bot)
-    rich_caption = build_start_message(greeting_name, use_custom_emojis=True)
-    plain_caption = build_start_message(greeting_name, use_custom_emojis=False)
+    rich_caption = build_start_message(
+        greeting_name,
+        use_custom_emojis=True,
+        referral_confirmation=referral_confirmation,
+    )
+    plain_caption = build_start_message(
+        greeting_name,
+        use_custom_emojis=False,
+        referral_confirmation=referral_confirmation,
+    )
     rich_kb = build_start_keyboard(
         bot_username=bot_username,
         include_add_to_group=not is_group,
@@ -408,11 +449,24 @@ async def handle_start(
             message.bot, chat_id=message.chat.id, sticker_id=welcome_sticker
         )
 
+    referral_confirmation: str | None = None
+    if outcome is not None and outcome.credited and outcome.referrer_id is not None:
+        referrer_label = _format_person_label(
+            outcome.referrer_name,
+            outcome.referrer_username,
+            outcome.referrer_id,
+        )
+        referral_confirmation = (
+            f"🎉 You were referred by <b>{referrer_label}</b> "
+            f"(ID: <code>{outcome.referrer_id}</code>)."
+        )
+
     greeting_name = first_name or getattr(message.chat, "title", None)
     await _dispatch_welcome_response(
         chat_id=message.chat.id,
         greeting_name=greeting_name,
         is_group=is_group,
+        referral_confirmation=referral_confirmation,
         message=message,
         bot=message.bot,
     )

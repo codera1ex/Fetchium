@@ -188,8 +188,9 @@ async def handle_refer_callback(
         if summary.star_balance < MIN_STAR_WITHDRAWAL:
             needed = MIN_STAR_WITHDRAWAL - summary.star_balance
             await callback.answer(
-                f"You need {needed} more ⭐ to claim! "
-                f"({summary.star_balance}/{MIN_STAR_WITHDRAWAL} ⭐)",
+                f"You need {needed} more Stars to reach the "
+                f"{MIN_STAR_WITHDRAWAL} Stars minimum claim! "
+                f"(Balance: {summary.star_balance} ⭐)",
                 show_alert=True,
             )
             return

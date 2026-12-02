@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import openpyxl
 import pytest
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, FSInputFile, Message
 
 from bot.handlers.admin import (
     handle_admin_callback,
@@ -304,16 +306,67 @@ async def test_admin_panel_telemetry_groups_and_strict_security(
         }
     )
     admin_repo.list_recent_errors = AsyncMock(return_value=[])
-    admin_repo.list_top_groups = AsyncMock(
-        return_value=[
-            SimpleNamespace(
-                telegram_chat_id=-100111,
-                title="Film Guild",
-                total_downloads=42,
-                total_interactions=60,
-            )
-        ]
-    )
+    top_sample = [
+        SimpleNamespace(
+            telegram_chat_id=-100111,
+            title="Film Guild",
+            is_active=True,
+            total_downloads=42,
+            total_interactions=60,
+            added_at=datetime(2026, 12, 1, 10, 0, tzinfo=UTC),
+            last_active_at=datetime(2026, 12, 2, 10, 0, tzinfo=UTC),
+        ),
+        SimpleNamespace(
+            telegram_chat_id=-100112,
+            title="Music Hub",
+            is_active=True,
+            total_downloads=31,
+            total_interactions=45,
+            added_at=datetime(2026, 12, 1, 11, 0, tzinfo=UTC),
+            last_active_at=datetime(2026, 12, 2, 9, 0, tzinfo=UTC),
+        ),
+        SimpleNamespace(
+            telegram_chat_id=-100113,
+            title="Anime Vault",
+            is_active=True,
+            total_downloads=25,
+            total_interactions=30,
+            added_at=datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+            last_active_at=datetime(2026, 12, 2, 8, 0, tzinfo=UTC),
+        ),
+        SimpleNamespace(
+            telegram_chat_id=-100114,
+            title="Docs Share",
+            is_active=True,
+            total_downloads=18,
+            total_interactions=22,
+            added_at=datetime(2026, 12, 1, 13, 0, tzinfo=UTC),
+            last_active_at=datetime(2026, 12, 2, 7, 0, tzinfo=UTC),
+        ),
+        SimpleNamespace(
+            telegram_chat_id=-100115,
+            title="ShouldBeTruncatedGroup",
+            is_active=True,
+            total_downloads=9,
+            total_interactions=12,
+            added_at=datetime(2026, 12, 1, 14, 0, tzinfo=UTC),
+            last_active_at=datetime(2026, 12, 2, 6, 0, tzinfo=UTC),
+        ),
+    ]
+    admin_repo.list_top_groups = AsyncMock(side_effect=lambda limit=4: top_sample[:limit])
+    all_groups_sample = [
+        *top_sample,
+        SimpleNamespace(
+            telegram_chat_id=-100116,
+            title="=MALICIOUS_FORMULA()",
+            is_active=False,
+            total_downloads=2,
+            total_interactions=5,
+            added_at=datetime(2026, 11, 30, 14, 0, tzinfo=UTC),
+            last_active_at=datetime(2026, 12, 1, 6, 0, tzinfo=UTC),
+        ),
+    ]
+    admin_repo.list_all_groups = AsyncMock(return_value=all_groups_sample)
     admin_repo.record_audit_log = AsyncMock()
 
     redis_conn = _InMemoryTelemetryRedis()
@@ -386,5 +439,70 @@ async def test_admin_panel_telemetry_groups_and_strict_security(
         admin_user_ids=[999],
     )
     groups_html = cb.message.edit_text.call_args.args[0]
+    groups_kb = cb.message.edit_text.call_args.kwargs["reply_markup"]
     assert "Total Active Groups: <b>14</b>" in groups_html
+    assert "Top 4 Active Groups" in groups_html
     assert "Film Guild" in groups_html
+    assert "Docs Share" in groups_html
+    assert "ShouldBeTruncatedGroup" not in groups_html
+    assert any(
+        btn.callback_data == "adm:groups_export" for row in groups_kb.inline_keyboard for btn in row
+    )
+
+    # Excel export sends valid .xlsx workbook of all groups and cleans up temp file
+    captured_docs: list[tuple[str, list[list[object]]]] = []
+
+    async def _fake_answer_document(**kwargs: object) -> None:
+        doc = kwargs["document"]
+        assert isinstance(doc, FSInputFile)
+        path_obj = Path(doc.path)
+        assert path_obj.exists()
+        wb = openpyxl.load_workbook(path_obj)
+        ws = wb.active
+        assert ws is not None
+        rows = [list(row) for row in ws.iter_rows(values_only=True)]
+        captured_docs.append((str(path_obj), rows))
+        wb.close()
+
+    cb.message.answer_document = AsyncMock(side_effect=_fake_answer_document)
+    cb.data = "adm:groups_export"
+    await handle_admin_callback(
+        cb,
+        admin_repo=admin_repo,
+        redis_client=redis_conn,  # type: ignore[arg-type]
+        settings=settings,  # type: ignore[arg-type]
+        admin_user_ids=[999],
+    )
+    assert len(captured_docs) == 1
+    temp_path_str, sheet_rows = captured_docs[0]
+    assert not Path(temp_path_str).exists()
+    assert not Path(temp_path_str).parent.exists()
+    assert sheet_rows[0] == [
+        "Chat ID",
+        "Title",
+        "Status (Active/Inactive)",
+        "Total Downloads",
+        "Total Interactions",
+        "Added At",
+        "Last Active",
+    ]
+    assert len(sheet_rows) == 1 + len(all_groups_sample)
+    assert sheet_rows[1][0] == -100111
+    assert sheet_rows[1][2] == "Active"
+    assert sheet_rows[-1][2] == "Inactive"
+    assert str(sheet_rows[-1][1]).startswith("'=")
+
+    # Unauthorized user cannot trigger adm:groups_export
+    unauth_export_cb = MagicMock(spec=CallbackQuery)
+    unauth_export_cb.from_user = SimpleNamespace(id=5555)
+    unauth_export_cb.data = "adm:groups_export"
+    unauth_export_cb.message = cb.message
+    unauth_export_cb.answer = AsyncMock()
+    cb.message.answer_document.reset_mock()
+    await handle_admin_callback(
+        unauth_export_cb,
+        admin_repo=admin_repo,
+        admin_user_ids=[999],
+    )
+    unauth_export_cb.answer.assert_awaited_once_with("⛔ Admin access required.", show_alert=True)
+    cb.message.answer_document.assert_not_awaited()

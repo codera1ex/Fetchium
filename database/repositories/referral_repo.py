@@ -45,6 +45,11 @@ class ReferralOutcome:
     is_new_user: bool
     status: str
     referrer_id: int | None = None
+    referrer_name: str | None = None
+    referrer_username: str | None = None
+    referred_user_id: int | None = None
+    referred_name: str | None = None
+    referred_username: str | None = None
     stars_awarded: int = 0
     new_referrer_balance: int | None = None
     new_referrer_count: int | None = None
@@ -232,6 +237,11 @@ class ReferralRepository:
                 is_new_user=True,
                 status="credited",
                 referrer_id=referrer_id,
+                referrer_name=referrer.first_name,
+                referrer_username=referrer.username,
+                referred_user_id=referred_user_id,
+                referred_name=clean_first,
+                referred_username=username,
                 stars_awarded=reward_stars,
                 new_referrer_balance=int(referrer.star_balance),
                 new_referrer_count=int(referrer.referral_count),

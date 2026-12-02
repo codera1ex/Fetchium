@@ -34,17 +34,21 @@ def build_start_message(
     first_name: str | None,
     *,
     use_custom_emojis: bool = True,
+    referral_confirmation: str | None = None,
 ) -> str:
     """Return a clean, minimal /start welcome caption in Telegram HTML (no command clutter)."""
     safe_name = escape(first_name) if first_name else "there"
     spark = _tg_emoji("5368324170671202286", "✨", enabled=use_custom_emojis)
     link_icon = _tg_emoji("5271604874419647061", "🔗", enabled=use_custom_emojis)
-    return (
+    text = (
         f"{spark} <b>Media Saveo Bot</b>\n"
         f"Welcome, <b>{safe_name}</b>.\n\n"
         f"<blockquote>{link_icon} Send or paste any public media or file link to start "
         "downloading right away — up to <code>2 GB</code> in chat or groups.</blockquote>"
     )
+    if referral_confirmation:
+        text += f"\n\n{referral_confirmation}"
+    return text
 
 
 def build_platforms_message(*, use_custom_emojis: bool = True) -> str:
@@ -176,11 +180,11 @@ def build_refer_card(
     star = _tg_emoji("5368324170671202286", "⭐", enabled=use_custom_emojis)
     remaining = max(0, min_claim - star_balance)
     claim_status = (
-        "✅ Ready to claim — tap <b>Claim Reward</b> below!"
+        f"✅ Ready to Claim (<b>{star_balance} Stars</b> available)"
         if remaining == 0
         else (
-            f"Need <b>{remaining}</b> more ⭐ to reach the "
-            f"<code>{min_claim} ⭐</code> claim threshold."
+            f"Need <b>{remaining}</b> more Stars to reach the "
+            f"<code>{min_claim} Stars</code> minimum claim."
         )
     )
     rank_part = f" · Rank: <b>#{rank}</b>" if rank is not None else ""
@@ -194,9 +198,9 @@ def build_refer_card(
         f"• <b>Your Invite Link:</b>\n{link_block}\n\n"
         "<blockquote>"
         f"• <b>Reward:</b> <code>+{reward_stars} Stars</code> per new user\n"
-        f"• <b>Min Claim:</b> <code>{min_claim} Stars</code>\n"
+        f"• <b>Min Claim:</b> <code>{min_claim} Stars</code> (no max limit)\n"
         f"• <b>Referrals:</b> <b>{referral_count}</b>{rank_part}\n"
-        f"• <b>Star Balance:</b> <b>{star_balance} ⭐</b>"
+        f"• <b>Balance:</b> <b>{star_balance} Stars</b> (<b>{star_balance} ⭐</b>)"
         "</blockquote>\n\n"
         f"{claim_status}"
     )
@@ -257,8 +261,8 @@ def build_claim_card(
         "🎁 <b>Claim Telegram Stars</b>\n\n"
         "<blockquote>"
         f"• <b>User ID:</b> <code>{user_id}</code>\n"
-        f"• <b>Eligible Balance:</b> <b>{star_balance} ⭐</b> "
-        f"(min <code>{min_claim} ⭐</code>)\n"
+        f"• <b>Available Balance:</b> <b>{star_balance} Stars</b> "
+        f"(min claim <code>{min_claim} Stars</code>)\n"
         f"• {contact_hint} using the button below and share your User ID "
         "to receive your Telegram Stars gift."
         "</blockquote>"

@@ -72,17 +72,30 @@ class AdminRepository:
                 "cached_entries": int(cached_entries or 0),
             }
 
-    async def list_top_groups(self, *, limit: int = 5) -> list[TelegramGroup]:
-        """Return most active active groups ordered by downloads and recency."""
+    async def list_top_groups(self, *, limit: int = 4) -> list[TelegramGroup]:
+        """Return most active groups ordered by downloads, interactions, and recency."""
         async with self._session_factory() as session:
             stmt = (
                 select(TelegramGroup)
                 .where(TelegramGroup.is_active.is_(True))
                 .order_by(
                     TelegramGroup.total_downloads.desc(),
+                    TelegramGroup.total_interactions.desc(),
                     TelegramGroup.last_active_at.desc(),
                 )
                 .limit(limit)
+            )
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
+
+    async def list_all_groups(self) -> list[TelegramGroup]:
+        """Return all tracked groups (active and inactive) for admin Excel export."""
+        async with self._session_factory() as session:
+            stmt = select(TelegramGroup).order_by(
+                TelegramGroup.is_active.desc(),
+                TelegramGroup.total_downloads.desc(),
+                TelegramGroup.total_interactions.desc(),
+                TelegramGroup.last_active_at.desc(),
             )
             result = await session.execute(stmt)
             return list(result.scalars().all())
