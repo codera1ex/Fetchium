@@ -450,6 +450,8 @@ class FFmpegProcessor:
 
         if request.output_kind in {OutputKind.IMAGE, OutputKind.ALBUM}:
             return await self._passthrough_image_or_album(request, input_path, workspace)
+        if request.output_kind == OutputKind.DOCUMENT:
+            return self._passthrough_document(request, input_path, workspace)
 
         probe_in = await self.probe(input_path)
         _validate_stream_probe(probe_in, output_kind=request.output_kind, is_output=False)
@@ -629,5 +631,46 @@ class FFmpegProcessor:
             width=width,
             height=height,
             mime_type=mime_type,
+            was_fast_remuxed=True,
+        )
+
+    def _passthrough_document(
+        self,
+        request: ProcessingRequest,
+        input_path: Path,
+        workspace: JobWorkspace,
+    ) -> ProcessedOutput:
+        """Pass through generic non-AV documents cleanly within workspace size bounds."""
+        file_size = input_path.stat().st_size
+        if file_size == 0:
+            raise MediaSaveoError(ErrorCode.PROCESSING_FAILED, "Downloaded file is empty.")
+        if file_size > request.max_file_size_bytes:
+            raise MediaSaveoError(
+                ErrorCode.FILE_TOO_LARGE,
+                f"Downloaded file ({file_size} bytes) exceeds limit.",
+            )
+
+        in_resolved = input_path.resolve()
+        ws_resolved = workspace.path.resolve()
+        try:
+            in_ws = in_resolved.is_relative_to(ws_resolved)
+        except ValueError:
+            in_ws = False
+
+        if in_ws:
+            output_path = input_path
+        else:
+            ext = input_path.suffix or (
+                f".{request.selected_format.ext}" if request.selected_format.ext else ""
+            )
+            base_name = sanitize_filename(request.title, max_length=80)
+            output_path = workspace.safe_path(f"{base_name}{ext}")
+            shutil.copy2(input_path, output_path)
+
+        return ProcessedOutput(
+            file_path=output_path,
+            output_kind=OutputKind.DOCUMENT,
+            file_size_bytes=file_size,
+            mime_type=mimetypes.guess_type(output_path.name)[0],
             was_fast_remuxed=True,
         )

@@ -30,6 +30,18 @@ from database.session import create_session_factory, create_warm_engine_from_set
 logger = get_logger("workers.cleanup")
 
 
+def _workspace_last_activity_ts(workspace_dir: Path) -> float:
+    """Return newest mtime among workspace_dir and any nested active download files."""
+    latest = workspace_dir.stat().st_mtime
+    with contextlib.suppress(OSError):
+        for entry in workspace_dir.rglob("*"):
+            with contextlib.suppress(OSError):
+                entry_mtime = entry.stat().st_mtime
+                if entry_mtime > latest:
+                    latest = entry_mtime
+    return latest
+
+
 def reap_orphaned_workspaces(
     temp_root: Path,
     *,
@@ -46,7 +58,7 @@ def reap_orphaned_workspaces(
         if not child.is_dir():
             continue
         try:
-            age = current_ts - child.stat().st_mtime
+            age = current_ts - _workspace_last_activity_ts(child)
             if age > ttl_seconds:
                 shutil.rmtree(child, ignore_errors=True)
                 removed += 1

@@ -33,6 +33,21 @@ _KNOWN_OTHER_PLATFORMS: dict[str, str] = {
     "fb.watch": "Facebook",
     "dailymotion.com": "Dailymotion",
     "soundcloud.com": "SoundCloud",
+    "terabox.com": "TeraBox",
+    "1024terabox.com": "TeraBox",
+    "1024tera.com": "TeraBox",
+    "teraboxapp.com": "TeraBox",
+    "teraboxlink.com": "TeraBox",
+    "terasharelink.com": "TeraBox",
+    "teraboxshare.com": "TeraBox",
+    "teraboxurl.com": "TeraBox",
+    "mirrobox.com": "TeraBox",
+    "nephobox.com": "TeraBox",
+    "freeterabox.com": "TeraBox",
+    "4funbox.com": "TeraBox",
+    "4funbox.co": "TeraBox",
+    "momerybox.com": "TeraBox",
+    "tibibox.com": "TeraBox",
 }
 
 SAFETY_AUTODELETE_SECONDS = 60

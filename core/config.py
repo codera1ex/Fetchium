@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BeforeValidator, Field, SecretStr, field_validator
+from pydantic import AliasChoices, BeforeValidator, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -106,6 +106,24 @@ class Settings(BaseSettings):
     operator_cookies_path: Path | None = None
     operator_po_token: SecretStr | None = None
     operator_youtube_proxy_url: str | None = None
+    operator_terabox_proxy_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "operator_terabox_proxy_url",
+            "terabox_proxy_url",
+            "OPERATOR_TERABOX_PROXY_URL",
+            "TERABOX_PROXY_URL",
+        ),
+    )
+    operator_terabox_cookie: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "operator_terabox_cookie",
+            "terabox_cookie",
+            "OPERATOR_TERABOX_COOKIE",
+            "TERABOX_COOKIE",
+        ),
+    )
 
     @field_validator(
         "webhook_url",
@@ -122,6 +140,8 @@ class Settings(BaseSettings):
         "ytdlp_external_downloader",
         "operator_po_token",
         "operator_youtube_proxy_url",
+        "operator_terabox_proxy_url",
+        "operator_terabox_cookie",
         mode="before",
     )
     @classmethod

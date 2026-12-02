@@ -7,6 +7,7 @@ import httpx
 from core.contracts.media import DiscoveryCountKind, DiscoveryResult
 from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.base import BaseProviderAdapter
+from core.providers.terabox_provider import is_terabox_url
 from core.providers.webpage_fallback import (
     discover_webpage_fallback,
     is_instagram_url,
@@ -56,6 +57,8 @@ class ProviderRegistry:
                 if result.count_kind != DiscoveryCountKind.ZERO:
                     return result
             except MediaSaveoError as exc:
+                if adapter.provider_id == "terabox" or is_terabox_url(url):
+                    raise
                 if exc.code in {ErrorCode.INVALID_URL, ErrorCode.UNSAFE_DESTINATION}:
                     raise
                 if exc.code == ErrorCode.ACCESS_RESTRICTED and not (

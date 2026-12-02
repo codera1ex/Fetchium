@@ -17,6 +17,7 @@ class OutputKind(StrEnum):
     SUBTITLES = "subtitles"
     IMAGE = "image"
     ALBUM = "album"
+    DOCUMENT = "document"
 
 
 class DiscoveryCountKind(StrEnum):

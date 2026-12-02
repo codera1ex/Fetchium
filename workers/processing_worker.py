@@ -43,6 +43,7 @@ from core.providers.format_normalizer import select_fallback_format, select_grou
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
 from core.providers.source_classifier import build_delivery_caption, classify_source
+from core.providers.terabox_provider import TeraboxProvider
 from core.providers.webpage_fallback import (
     close_shared_http_client,
     discover_webpage_fallback,
@@ -532,7 +533,7 @@ async def process_media_task(
                 dl_req: ProcessingRequest,
                 meta_out: dict[str, Any] | None = None,
             ) -> Path:
-                if meta_out is not None and isinstance(dl_adapter, YtDlpAdapter):
+                if meta_out is not None and isinstance(dl_adapter, (YtDlpAdapter, TeraboxProvider)):
                     coro = dl_adapter.download(
                         dl_req,
                         ws.path,
@@ -573,7 +574,7 @@ async def process_media_task(
                 cur_req: ProcessingRequest,
                 cur_fmt: MediaFormat,
             ) -> tuple[Path, ProcessedOutput, float, float]:
-                nonlocal item_title, caption, audio_caption
+                nonlocal item_title, caption, audio_caption, selected_fmt
                 dl_meta: dict[str, Any] = {}
                 t_dl = time.perf_counter()
                 cur_raw = await _run_download_cancellable(
@@ -582,6 +583,18 @@ async def process_media_task(
                     meta_out=dl_meta if task.direct_mode else None,
                 )
                 dl_elapsed_ms = (time.perf_counter() - t_dl) * 1000.0
+                if isinstance(dl_meta.get("selected_format"), MediaFormat):
+                    dl_fmt = dl_meta["selected_format"]
+                    cur_fmt = dl_fmt
+                    selected_fmt = dl_fmt
+                    cur_req = cur_req.model_copy(
+                        update={"selected_format": dl_fmt, "output_kind": dl_fmt.output_kind}
+                    )
+                elif isinstance(dl_meta.get("output_kind"), OutputKind):
+                    cur_kind = dl_meta["output_kind"]
+                    cur_fmt = cur_fmt.model_copy(update={"output_kind": cur_kind})
+                    selected_fmt = cur_fmt
+                    cur_req = cur_req.model_copy(update={"output_kind": cur_kind})
                 if dl_meta.get("title"):
                     item_title = str(dl_meta["title"])
                     cur_req = cur_req.model_copy(update={"title": item_title})
@@ -593,7 +606,11 @@ async def process_media_task(
                     )
                 if await queue.is_cancelled(task.job_id):
                     raise JobCancelledError()
-                if cur_fmt.output_kind not in {OutputKind.IMAGE, OutputKind.ALBUM}:
+                if cur_fmt.output_kind not in {
+                    OutputKind.IMAGE,
+                    OutputKind.ALBUM,
+                    OutputKind.DOCUMENT,
+                }:
                     await _emit("Remuxing", title=item_title)
                 t_mux = time.perf_counter()
                 cur_out = await processor.process(cur_req, cur_raw, ws)
@@ -720,6 +737,8 @@ async def process_media_task(
                         if processed.output_kind in {OutputKind.AUDIO_MP3, OutputKind.AUDIO_M4A}
                         else "upload_photo"
                         if processed.output_kind in {OutputKind.IMAGE, OutputKind.ALBUM}
+                        else "upload_document"
+                        if processed.output_kind == OutputKind.DOCUMENT
                         else "upload_video"
                     )
                     _spawn_bg(bot.send_chat_action(chat_id=task.chat_id, action=action_kind))
@@ -729,6 +748,7 @@ async def process_media_task(
             redis_conn = getattr(queue, "_redis", None)
             if (
                 task.direct_mode
+                and adapter.provider_id != "terabox"
                 and processed.output_kind == OutputKind.VIDEO_MP4
                 and not selected_fmt.is_audio_only
                 and redis_conn is not None
@@ -955,6 +975,18 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                 allow_non_standard_ports=settings.allow_non_standard_ports,
                 max_redirect_hops=settings.max_redirect_hops,
                 max_file_size_bytes=settings.max_file_size_bytes,
+            ),
+            TeraboxProvider(
+                operator_terabox_cookie=(
+                    settings.operator_terabox_cookie.get_secret_value()
+                    if settings.operator_terabox_cookie
+                    else None
+                ),
+                operator_terabox_proxy_url=settings.operator_terabox_proxy_url,
+                allow_non_standard_ports=settings.allow_non_standard_ports,
+                max_redirect_hops=settings.max_redirect_hops,
+                max_file_size_bytes=settings.max_file_size_bytes,
+                download_timeout_seconds=settings.download_timeout_seconds,
             ),
             YtDlpAdapter(
                 operator_cookies_path=settings.operator_cookies_path,

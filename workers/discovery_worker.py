@@ -18,6 +18,11 @@ from core.logging import (
 from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
+from core.providers.terabox_provider import (
+    TeraboxProvider,
+    is_terabox_url,
+    normalize_terabox_url,
+)
 from core.providers.webpage_fallback import close_shared_http_client, set_redirect_cache_redis
 from core.providers.ytdlp_adapter import YtDlpAdapter, log_ytdlp_js_startup_status
 from core.queue.job_queue import (
@@ -126,7 +131,11 @@ async def process_discovery_task(
                     cache_hit = True
 
         if result is None:
-            if isinstance(registry, ProviderRegistry):
+            if is_terabox_url(task.url):
+                tb_url = normalize_terabox_url(task.url)
+                tb_adapter = registry.get_by_id("terabox")
+                result = await tb_adapter.discover(tb_url)
+            elif isinstance(registry, ProviderRegistry):
                 result = await registry.discover_with_fallback(task.url)
             else:
                 adapter = registry.resolve(task.url)
@@ -233,6 +242,18 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
                 allow_non_standard_ports=settings.allow_non_standard_ports,
                 max_redirect_hops=settings.max_redirect_hops,
                 max_file_size_bytes=settings.max_file_size_bytes,
+            ),
+            TeraboxProvider(
+                operator_terabox_cookie=(
+                    settings.operator_terabox_cookie.get_secret_value()
+                    if settings.operator_terabox_cookie
+                    else None
+                ),
+                operator_terabox_proxy_url=settings.operator_terabox_proxy_url,
+                allow_non_standard_ports=settings.allow_non_standard_ports,
+                max_redirect_hops=settings.max_redirect_hops,
+                max_file_size_bytes=settings.max_file_size_bytes,
+                download_timeout_seconds=settings.download_timeout_seconds,
             ),
             YtDlpAdapter(
                 operator_cookies_path=settings.operator_cookies_path,
