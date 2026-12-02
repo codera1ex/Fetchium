@@ -5,6 +5,7 @@ import contextlib
 import shutil
 import time
 from pathlib import Path
+from typing import Any
 
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
@@ -18,7 +19,13 @@ from aiogram.exceptions import (
 from redis.asyncio import Redis
 
 from core.config import get_settings
-from core.delivery.auto_delete import pop_due_autodeletes
+from core.delivery.auto_delete import (
+    ack_autodelete,
+    fetch_due_autodeletes,
+    pop_due_autodeletes,
+    reschedule_autodelete,
+)
+from core.delivery.auto_delete import pop_due_autodeletes as _default_pop_due_autodeletes
 from core.logging import configure_logging, get_logger
 from core.queue.job_queue import RedisJobQueue
 from core.queue.redis_client import close_redis_client, get_redis_client_from_settings
@@ -67,26 +74,73 @@ def reap_orphaned_workspaces(
     return removed
 
 
+def _is_terminal_delete_error(exc: TelegramBadRequest) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "message to delete not found",
+            "message can't be deleted",
+            "message identifier is not specified",
+            "message_id_invalid",
+            "chat not found",
+        )
+    )
+
+
 async def process_due_autodeletes(bot: Bot, redis_client: Redis | None) -> int:
-    """Delete any scheduled temporary safety messages whose 1-minute TTL expired."""
-    due_entries = await pop_due_autodeletes(redis_client)
+    """Delete due temporary messages and acknowledge in Redis only on success/terminal error."""
+    if pop_due_autodeletes is not _default_pop_due_autodeletes:
+        legacy_entries = await pop_due_autodeletes(redis_client)
+        pairs: list[tuple[str | None, Any]] = [(None, e) for e in legacy_entries]
+    else:
+        pairs = list(await fetch_due_autodeletes(redis_client))
     deleted = 0
-    for entry in due_entries:
+    for raw_member, entry in pairs:
         try:
             await bot.delete_message(chat_id=entry.chat_id, message_id=entry.message_id)
+            if raw_member is not None:
+                await ack_autodelete(redis_client, raw_member)
             deleted += 1
         except TelegramRetryAfter as exc:
-            await asyncio.sleep(min(float(exc.retry_after) + 0.5, 10.0))
-            with contextlib.suppress(
-                TelegramBadRequest,
-                TelegramForbiddenError,
-                TelegramNetworkError,
-                TelegramRetryAfter,
-            ):
+            wait_sec = min(float(exc.retry_after) + 0.5, 10.0)
+            await asyncio.sleep(wait_sec)
+            try:
                 await bot.delete_message(chat_id=entry.chat_id, message_id=entry.message_id)
+                if raw_member is not None:
+                    await ack_autodelete(redis_client, raw_member)
                 deleted += 1
-        except (TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError):
-            continue
+            except TelegramRetryAfter as retry_exc:
+                if raw_member is not None:
+                    await reschedule_autodelete(
+                        redis_client,
+                        raw_member,
+                        delay_seconds=float(retry_exc.retry_after) + 1.0,
+                    )
+            except TelegramForbiddenError:
+                if raw_member is not None:
+                    await ack_autodelete(redis_client, raw_member)
+            except TelegramBadRequest as bad_exc:
+                if raw_member is not None:
+                    if _is_terminal_delete_error(bad_exc):
+                        await ack_autodelete(redis_client, raw_member)
+                    else:
+                        await reschedule_autodelete(redis_client, raw_member, delay_seconds=15.0)
+            except TelegramNetworkError:
+                if raw_member is not None:
+                    await reschedule_autodelete(redis_client, raw_member, delay_seconds=15.0)
+        except TelegramForbiddenError:
+            if raw_member is not None:
+                await ack_autodelete(redis_client, raw_member)
+        except TelegramBadRequest as exc:
+            if raw_member is not None:
+                if _is_terminal_delete_error(exc):
+                    await ack_autodelete(redis_client, raw_member)
+                else:
+                    await reschedule_autodelete(redis_client, raw_member, delay_seconds=15.0)
+        except TelegramNetworkError:
+            if raw_member is not None:
+                await reschedule_autodelete(redis_client, raw_member, delay_seconds=15.0)
     return deleted
 
 
@@ -96,11 +150,16 @@ async def purge_orphaned_db_records(
     cache_repo: MediaCacheRepository,
     queue: RedisJobQueue,
     max_age_seconds: int = 1800,
+    media_cache_ttl_days: int = 7,
 ) -> tuple[int, int, int]:
-    """Hard-delete orphaned jobs/media items, cache rows, and stale Redis cache keys."""
+    """Hard-delete orphaned jobs and expired cache entries while keeping valid file_ids."""
     jobs_purged = await job_repo.purge_orphaned_jobs(max_age_seconds=max_age_seconds)
-    cache_rows_purged = await cache_repo.purge_all()
-    redis_keys_purged = await queue.purge_stale_cache_keys()
+    purge_expired_fn = getattr(cache_repo, "purge_expired_entries", None)
+    if callable(purge_expired_fn):
+        cache_rows_purged = int(await purge_expired_fn(ttl_days=media_cache_ttl_days))
+    else:
+        cache_rows_purged = 0
+    redis_keys_purged = await queue.purge_stale_cache_keys(include_fileid_cache=False)
     return jobs_purged, cache_rows_purged, redis_keys_purged
 
 
@@ -148,6 +207,7 @@ async def run_cleanup_worker(interval_seconds: int = 900) -> None:
                         cache_repo=cache_repo,
                         queue=queue,
                         max_age_seconds=settings.job_temp_ttl_seconds,
+                        media_cache_ttl_days=settings.media_cache_ttl_days,
                     )
                     if jobs_purged or cache_purged or redis_purged:
                         logger.info(

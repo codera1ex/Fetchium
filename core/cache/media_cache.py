@@ -29,9 +29,11 @@ class TwoTierMediaCache:
         *,
         redis_client: Redis | None,
         repo: MediaCacheRepository | None,
+        ttl_seconds: int | None = None,
     ) -> None:
         self._redis = redis_client
         self._repo = repo
+        self._l1_ttl_seconds = max(60, ttl_seconds) if ttl_seconds is not None else _L1_TTL_SECONDS
 
     @staticmethod
     def _l1_key(url_hash: str, format_signature: str) -> str:
@@ -106,4 +108,4 @@ class TwoTierMediaCache:
             "file_size_bytes": entry.file_size_bytes,
             "duration_seconds": entry.duration_seconds,
         }
-        await self._redis.set(key, json.dumps(payload), ex=_L1_TTL_SECONDS)
+        await self._redis.set(key, json.dumps(payload), ex=self._l1_ttl_seconds)

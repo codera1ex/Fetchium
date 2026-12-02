@@ -364,6 +364,11 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
         if in_flight:
             with contextlib.suppress(Exception):
                 await asyncio.gather(*in_flight, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            tb_prov = registry.get_by_id("terabox")
+            aclose_fn = getattr(tb_prov, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
         await close_shared_http_client()
         await close_redis_client()
         await engine.dispose()

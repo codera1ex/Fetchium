@@ -32,7 +32,11 @@ from core.errors.taxonomy import ErrorCode, MediaSaveoError, get_user_safe_messa
 from core.logging import bind_request_context, clear_request_context, generate_request_id
 from core.metrics import record_daily_activity
 from core.providers.format_normalizer import select_group_auto_format
-from core.queue.job_queue import DEFAULT_STALE_MAX_AGE_SECONDS, is_request_stale
+from core.queue.job_queue import (
+    CANCEL_MARKUP_KEY_PREFIX,
+    DEFAULT_STALE_MAX_AGE_SECONDS,
+    is_request_stale,
+)
 from database.repositories.group_repo import GroupRepository
 
 router = Router(name="urls")
@@ -291,6 +295,26 @@ async def _process_url_intake_impl(
                 user_id=uid,
                 job_id=job_id,
             )
+            if redis_client is not None:
+                cancel_btn = wait_kb.inline_keyboard[0][0]
+                if cancel_btn.callback_data:
+                    with contextlib.suppress(Exception):
+                        await redis_client.set(
+                            f"{CANCEL_MARKUP_KEY_PREFIX}{job_id}",
+                            cancel_btn.callback_data,
+                            ex=3600,
+                        )
+            edit_markup = getattr(target_status_msg, "edit_reply_markup", None)
+            if callable(edit_markup):
+                with contextlib.suppress(
+                    TelegramBadRequest,
+                    TelegramNetworkError,
+                    TelegramRetryAfter,
+                ):
+                    res = edit_markup(reply_markup=wait_kb)
+                    if inspect.isawaitable(res):
+                        await res
+                        return
             await _safe_edit_status(
                 target_status_msg,
                 format_progress_text(

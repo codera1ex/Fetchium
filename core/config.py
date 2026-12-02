@@ -79,6 +79,7 @@ class Settings(BaseSettings):
     enable_tmpfs_workspace: bool = False
     job_temp_ttl_seconds: int = Field(default=3600, ge=60)
     discovery_cache_ttl_seconds: int = Field(default=900, ge=30, le=86_400)
+    media_cache_ttl_days: int = Field(default=7, ge=1, le=365)
     max_file_size_bytes: int = Field(default=2_097_152_000, ge=1_048_576)
     bot_api_max_bytes: int = Field(default=51_380_224, ge=1_048_576)
     max_concurrent_jobs_per_user: int = Field(default=2, ge=1, le=10)

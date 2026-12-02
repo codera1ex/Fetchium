@@ -1,5 +1,6 @@
 """Async, SSRF-hardened TeraBox share discovery and download provider."""
 
+import asyncio
 import contextlib
 import importlib
 import json
@@ -335,6 +336,9 @@ class TeraboxProvider(BaseProviderAdapter):
         self._request_timeout_seconds = request_timeout_seconds
         self._download_timeout_seconds = download_timeout_seconds
         self._http_client = http_client
+        self._pooled_client: httpx.AsyncClient | None = None
+        self._pooled_loop: asyncio.AbstractEventLoop | None = None
+        self._client_lock = asyncio.Lock()
 
     def can_handle(self, url: str) -> bool:
         return is_terabox_url(url)
@@ -424,6 +428,7 @@ class TeraboxProvider(BaseProviderAdapter):
         base_kwargs: dict[str, Any] = {
             "timeout": timeout,
             "follow_redirects": False,
+            "limits": httpx.Limits(max_connections=20, max_keepalive_connections=10),
         }
         proxy_url = self._operator_terabox_proxy_url
         if not proxy_url:
@@ -452,6 +457,36 @@ class TeraboxProvider(BaseProviderAdapter):
                 "OPERATOR_TERABOX_PROXY_URL is invalid or uses an unsupported proxy scheme.",
                 user_message="TeraBox proxy configuration is invalid.",
             ) from exc
+
+    async def _acquire_shared_client(self) -> httpx.AsyncClient:
+        """Return injected or lazily pooled AsyncClient bound to the current event loop."""
+        if self._http_client is not None:
+            return self._http_client
+        loop = asyncio.get_running_loop()
+        async with self._client_lock:
+            if (
+                self._pooled_client is not None
+                and not self._pooled_client.is_closed
+                and self._pooled_loop is loop
+            ):
+                return self._pooled_client
+            if self._pooled_client is not None and not self._pooled_client.is_closed:
+                with contextlib.suppress(Exception):
+                    await self._pooled_client.aclose()
+            self._pooled_client = self._create_managed_client(
+                timeout_seconds=self._request_timeout_seconds
+            )
+            self._pooled_loop = loop
+            return self._pooled_client
+
+    async def aclose(self) -> None:
+        """Close the internally managed pooled HTTP client, if open."""
+        async with self._client_lock:
+            if self._pooled_client is not None and not self._pooled_client.is_closed:
+                with contextlib.suppress(Exception):
+                    await self._pooled_client.aclose()
+            self._pooled_client = None
+            self._pooled_loop = None
 
     async def _request_with_redirects(
         self,
@@ -1244,7 +1279,13 @@ class TeraboxProvider(BaseProviderAdapter):
 
         return None, best_err
 
-    async def discover(self, url: str, *, max_items: int = 25) -> DiscoveryResult:
+    async def discover(
+        self,
+        url: str,
+        *,
+        max_items: int = 25,
+        target_fs_id: str | None = None,
+    ) -> DiscoveryResult:
         t_start = time.perf_counter()
         if not is_terabox_url(url):
             raise MediaSaveoError(
@@ -1281,10 +1322,21 @@ class TeraboxProvider(BaseProviderAdapter):
                     user_message="No downloadable files were found in this TeraBox link.",
                 )
 
+            total_available = len(entries)
+            work_entries = entries
+            if target_fs_id:
+                matched_entries = [
+                    e for e in entries if str(e.get("fs_id") or "").strip() == target_fs_id
+                ]
+                if matched_entries:
+                    work_entries = matched_entries
+
             items: list[MediaItem] = []
             oversized_count = 0
             best_resolve_err: MediaSaveoError | None = None
-            for idx, entry in enumerate(entries):
+            for idx, entry in enumerate(work_entries):
+                if len(items) >= max_items:
+                    break
                 filename = str(
                     entry.get("server_filename")
                     or entry.get("filename")
@@ -1380,18 +1432,14 @@ class TeraboxProvider(BaseProviderAdapter):
                 url_hash=norm.url_hash,
                 count_kind=count_kind,
                 items=items,
-                total_available_count=len(entries),
-                was_truncated=len(entries) > len(items),
+                total_available_count=total_available,
+                was_truncated=total_available > len(items),
                 extract_ms=extract_ms,
             )
 
         try:
-            if self._http_client is not None:
-                return await _run_discover(self._http_client)
-            async with self._create_managed_client(
-                timeout_seconds=self._request_timeout_seconds
-            ) as client:
-                return await _run_discover(client)
+            shared_client = await self._acquire_shared_client()
+            return await _run_discover(shared_client)
         except MediaSaveoError:
             raise
         except SSRFError as exc:
@@ -1430,7 +1478,16 @@ class TeraboxProvider(BaseProviderAdapter):
             )
 
         if not dlink:
-            disc = await self.discover(request.source_url, max_items=25)
+            target_fs_id = (
+                chosen_format.format_id.strip()
+                if chosen_format.format_id and chosen_format.format_id.strip().isdigit()
+                else None
+            )
+            disc = await self.discover(
+                request.source_url,
+                max_items=1,
+                target_fs_id=target_fs_id,
+            )
             candidate_item = next(
                 (
                     it
@@ -1494,18 +1551,29 @@ class TeraboxProvider(BaseProviderAdapter):
             current_url = target.url
             last_touch_at = time.monotonic()
 
+            stream_timeout = httpx.Timeout(
+                connect=10.0,
+                read=float(self._download_timeout_seconds),
+                write=15.0,
+                pool=10.0,
+            )
             for hop in range(1, self._max_redirect_hops + 2):
                 await verify_pinned_ip(target)
-                async with client.stream(
-                    "GET",
-                    current_url,
-                    headers=self._build_headers(
+                stream_kwargs: dict[str, Any] = {
+                    "headers": self._build_headers(
                         current_url,
                         referer=request.source_url,
                         accept="*/*",
                         client=client,
                     ),
-                    follow_redirects=False,
+                    "follow_redirects": False,
+                }
+                if self._http_client is None:
+                    stream_kwargs["timeout"] = stream_timeout
+                async with client.stream(
+                    "GET",
+                    current_url,
+                    **stream_kwargs,
                 ) as resp:
                     if resp.is_redirect and "location" in resp.headers:
                         next_url = urljoin(current_url, resp.headers["location"])
@@ -1600,12 +1668,8 @@ class TeraboxProvider(BaseProviderAdapter):
             )
 
         try:
-            if self._http_client is not None:
-                return await _stream_download(self._http_client)
-            async with self._create_managed_client(
-                timeout_seconds=float(self._download_timeout_seconds)
-            ) as client:
-                return await _stream_download(client)
+            shared_client = await self._acquire_shared_client()
+            return await _stream_download(shared_client)
         except MediaSaveoError:
             dest_path.unlink(missing_ok=True)
             raise

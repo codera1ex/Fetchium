@@ -256,6 +256,17 @@ class _ZeroRetentionFakeDB:
         for key in [k for k in self.media_cache if k[0] == url_hash]:
             del self.media_cache[key]
 
+    async def purge_expired_entries(self, *, ttl_days: int = 7) -> int:
+        cutoff = datetime.now(UTC) - timedelta(days=max(1, ttl_days))
+        expired_keys = [
+            key
+            for key, entry in self.media_cache.items()
+            if getattr(entry, "last_hit_at", datetime.now(UTC)) < cutoff
+        ]
+        for key in expired_keys:
+            del self.media_cache[key]
+        return len(expired_keys)
+
     async def purge_all(self) -> int:
         count = len(self.media_cache)
         self.media_cache.clear()
@@ -584,7 +595,8 @@ async def test_failures_cancellations_and_orphan_sweep_purge_everything_except_u
     assert p_jid not in db.media_items
     assert not (tmp_path / str(p_jid)).exists()
 
-    # 4. Orphan sweep removes aged DB jobs, cache rows, and stale Redis keys
+    # 4. Orphan sweep removes aged DB jobs, expired (>TTL) cache rows & discovery keys,
+    #    while preserving valid reusable Telegram file_id cache entries
     orphan_jid = uuid4()
     orphan_job = await db.create_job(
         job_id=orphan_jid,
@@ -595,23 +607,32 @@ async def test_failures_cancellations_and_orphan_sweep_purge_everything_except_u
         url_hash="o" * 64,
     )
     orphan_job.updated_at = datetime.now(UTC) - timedelta(hours=2)
-    db.media_cache[("o" * 64, "mp4_720p")] = SimpleNamespace(telegram_file_id="fid_old")
+    db.media_cache[("o" * 64, "mp4_720p")] = SimpleNamespace(
+        telegram_file_id="fid_expired",
+        last_hit_at=datetime.now(UTC) - timedelta(days=10),
+    )
+    db.media_cache[("f" * 64, "mp4_720p")] = SimpleNamespace(
+        telegram_file_id="fid_fresh",
+        last_hit_at=datetime.now(UTC) - timedelta(hours=1),
+    )
     redis.kv["cache:discovery:old"] = "{}"
-    redis.kv["cache:fileid:old:mp4_720p"] = "{}"
+    redis.kv["cache:fileid:fresh:mp4_720p"] = "{}"
 
     jobs_purged, cache_purged, redis_purged = await purge_orphaned_db_records(
         job_repo=db,  # type: ignore[arg-type]
         cache_repo=db,  # type: ignore[arg-type]
         queue=queue,
         max_age_seconds=1800,
+        media_cache_ttl_days=7,
     )
     assert jobs_purged == 1
     assert cache_purged == 1
-    assert redis_purged == 2
+    assert redis_purged == 1
     assert not db.jobs
-    assert not db.media_cache
+    assert ("o" * 64, "mp4_720p") not in db.media_cache
+    assert ("f" * 64, "mp4_720p") in db.media_cache
     assert "cache:discovery:old" not in redis.kv
-    assert "cache:fileid:old:mp4_720p" not in redis.kv
+    assert "cache:fileid:fresh:mp4_720p" in redis.kv
     assert 7 in db.users
     assert "ratelimit:user:7" in redis.kv
 

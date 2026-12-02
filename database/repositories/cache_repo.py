@@ -1,6 +1,6 @@
 """Async repository for durable Telegram file_id deduplication cache (SMART-01)."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -93,6 +93,16 @@ class MediaCacheRepository:
         async with self._session_factory() as session:
             await session.execute(delete(MediaCache).where(MediaCache.url_hash == url_hash))
             await session.commit()
+
+    async def purge_expired_entries(self, *, ttl_days: int = 7) -> int:
+        """Delete only expired file_id cache entries older than ttl_days."""
+        cutoff = datetime.now(UTC) - timedelta(days=max(1, ttl_days))
+        async with self._session_factory() as session:
+            result = await session.execute(
+                delete(MediaCache).where(MediaCache.last_hit_at < cutoff)
+            )
+            await session.commit()
+            return int(getattr(result, "rowcount", 0) or 0)
 
     async def purge_all(self) -> int:
         """Hard-delete any lingering media_cache rows for zero-retention enforcement."""

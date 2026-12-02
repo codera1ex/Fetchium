@@ -1,8 +1,9 @@
 """/start, /help, group @mention welcome, menu navigation, and Force-Join handlers."""
 
+import asyncio
 import contextlib
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
@@ -46,6 +47,7 @@ from bot.ui.messages import (
 )
 from bot.ui.stickers import send_optional_sticker
 from core.config import Settings
+from core.logging import get_logger
 from core.metrics import record_daily_activity
 from database.repositories.group_repo import GroupRepository
 from database.repositories.referral_repo import (
@@ -56,9 +58,91 @@ from database.repositories.referral_repo import (
 from database.repositories.user_repo import UserRepository
 
 router = Router(name="start_help")
+logger = get_logger("bot.handlers.start_help")
 
 _GROUP_CHAT_TYPES = frozenset({"group", "supergroup"})
 _WELCOME_BANNER_PATH = Path(__file__).resolve().parent.parent / "assets" / "welcome_banner.jpg"
+_WELCOME_BANNER_TTL_SECONDS = 30 * 86_400
+_WELCOME_BANNER_FILE_ID_CACHE: dict[str, str] = {}
+_BG_START_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _spawn_start_bg(coro: Coroutine[Any, Any, Any], *, label: str) -> None:
+    """Run non-blocking /start notifications in the background with safe error logging."""
+    task: asyncio.Task[Any] = asyncio.create_task(coro)
+    _BG_START_TASKS.add(task)
+
+    def _on_done(done_task: asyncio.Task[Any]) -> None:
+        _BG_START_TASKS.discard(done_task)
+        if done_task.cancelled():
+            return
+        exc = done_task.exception()
+        if exc is not None:
+            logger.warning("start_background_task_failed", task=label, error=str(exc))
+
+    task.add_done_callback(_on_done)
+
+
+def _banner_cache_key(banner_path: Path, bot: Bot | None) -> str:
+    try:
+        st = banner_path.stat()
+        version = f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        version = "missing"
+    raw_bot_id = getattr(bot, "id", None) if bot is not None else None
+    bot_scope = str(raw_bot_id) if isinstance(raw_bot_id, int) else "default"
+    return f"ui:welcome_banner_file_id:{bot_scope}:{version}"
+
+
+async def _get_cached_banner_file_id(cache_key: str, redis_client: Redis | None) -> str | None:
+    mem_val = _WELCOME_BANNER_FILE_ID_CACHE.get(cache_key)
+    if mem_val:
+        return mem_val
+    if redis_client is None:
+        return None
+    with contextlib.suppress(Exception):
+        raw = await redis_client.get(cache_key)
+        if raw is not None:
+            fid = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            fid = fid.strip()
+            if fid:
+                _WELCOME_BANNER_FILE_ID_CACHE[cache_key] = fid
+                return fid
+    return None
+
+
+async def _store_cached_banner_file_id(
+    cache_key: str,
+    file_id: str,
+    redis_client: Redis | None,
+) -> None:
+    _WELCOME_BANNER_FILE_ID_CACHE[cache_key] = file_id
+    if redis_client is None:
+        return
+    with contextlib.suppress(Exception):
+        if hasattr(redis_client, "setex"):
+            await redis_client.setex(cache_key, _WELCOME_BANNER_TTL_SECONDS, file_id)
+        else:
+            await redis_client.set(cache_key, file_id, ex=_WELCOME_BANNER_TTL_SECONDS)
+
+
+async def _invalidate_cached_banner_file_id(cache_key: str, redis_client: Redis | None) -> None:
+    _WELCOME_BANNER_FILE_ID_CACHE.pop(cache_key, None)
+    if redis_client is None:
+        return
+    with contextlib.suppress(Exception):
+        await redis_client.delete(cache_key)
+
+
+def _extract_photo_file_id(sent_msg: object) -> str | None:
+    photos = getattr(sent_msg, "photo", None)
+    if not isinstance(photos, (list, tuple)) or not photos:
+        return None
+    fid = getattr(photos[-1], "file_id", None)
+    if isinstance(fid, str) and fid.strip():
+        return fid.strip()
+    return None
+
 
 _LIMITS_MESSAGE = (
     "⚙️ <b>Service Limits &amp; Delivery</b>\n\n"
@@ -149,8 +233,9 @@ async def _send_welcome_card(
     fallback_reply_markup: InlineKeyboardMarkup | None = None,
     message: Message | None = None,
     bot: Bot | None = None,
+    redis_client: Redis | None = None,
 ) -> None:
-    """Send the welcome banner image with HTML caption, safely falling back on restrictions."""
+    """Send the welcome banner image with HTML caption, caching Telegram file_id cleanly."""
     if message is None and bot is None:
         return
 
@@ -159,7 +244,7 @@ async def _send_welcome_card(
     has_rich_fallback = (plain_caption != caption) or (plain_markup != reply_markup)
 
     def _photo_call(
-        target_photo: FSInputFile,
+        target_photo: FSInputFile | str,
         target_caption: str,
         target_markup: InlineKeyboardMarkup,
     ) -> Callable[[], Awaitable[Any]]:
@@ -202,23 +287,53 @@ async def _send_welcome_card(
         if has_rich_fallback:
             attempts.append((plain_caption, plain_markup))
 
-        for cur_caption, cur_markup in attempts:
-            try:
-                await send_with_flood_guard(
-                    _photo_call(FSInputFile(banner_path), cur_caption, cur_markup),
-                    scope="start_welcome",
-                    chat_id=chat_id,
-                    max_wait_seconds=5.0,
-                    retry_once=True,
-                    suppress_errors=(),
-                )
-                return
-            except TelegramForbiddenError:
-                return
-            except TelegramBadRequest as exc:
-                if _is_photo_permission_error(exc):
+        resolved_bot = bot or getattr(message, "bot", None)
+        cache_key = _banner_cache_key(banner_path, resolved_bot)
+        cached_file_id = await _get_cached_banner_file_id(cache_key, redis_client)
+
+        if cached_file_id:
+            for cur_caption, cur_markup in attempts:
+                try:
+                    await send_with_flood_guard(
+                        _photo_call(cached_file_id, cur_caption, cur_markup),
+                        scope="start_welcome",
+                        chat_id=chat_id,
+                        max_wait_seconds=5.0,
+                        retry_once=True,
+                        suppress_errors=(),
+                    )
+                    return
+                except TelegramForbiddenError:
+                    return
+                except TelegramBadRequest as exc:
+                    if _is_photo_permission_error(exc):
+                        break
+                    # Invalidate stale/rejected file_id and fall through to disk FSInputFile upload.
+                    await _invalidate_cached_banner_file_id(cache_key, redis_client)
+                    cached_file_id = None
                     break
-                continue
+
+        if not cached_file_id:
+            for cur_caption, cur_markup in attempts:
+                try:
+                    sent_msg = await send_with_flood_guard(
+                        _photo_call(FSInputFile(banner_path), cur_caption, cur_markup),
+                        scope="start_welcome",
+                        chat_id=chat_id,
+                        max_wait_seconds=5.0,
+                        retry_once=True,
+                        suppress_errors=(),
+                    )
+                    uploaded_fid = _extract_photo_file_id(sent_msg)
+                    if uploaded_fid is not None:
+                        await _store_cached_banner_file_id(cache_key, uploaded_fid, redis_client)
+                    return
+                except TelegramForbiddenError:
+                    return
+                except TelegramBadRequest as exc:
+                    if _is_photo_permission_error(exc):
+                        break
+                    continue
 
     text_attempts: list[tuple[str, InlineKeyboardMarkup]] = [(caption, reply_markup)]
     if has_rich_fallback:
@@ -354,6 +469,7 @@ async def _dispatch_welcome_response(
     referral_confirmation: str | None = None,
     message: Message | None = None,
     bot: Bot | None = None,
+    redis_client: Redis | None = None,
 ) -> None:
     bot_username = await _resolve_bot_username(bot)
     rich_caption = build_start_message(
@@ -384,6 +500,7 @@ async def _dispatch_welcome_response(
         fallback_reply_markup=plain_kb,
         message=message,
         bot=bot,
+        redis_client=redis_client,
     )
 
 
@@ -437,7 +554,11 @@ async def handle_start(
         referrer_id=referrer_id,
         redis_client=redis_client,
     )
-    await _notify_referrer_credit(bot=getattr(message, "bot", None), outcome=outcome)
+    if getattr(message, "bot", None) is not None and outcome is not None and outcome.credited:
+        _spawn_start_bg(
+            _notify_referrer_credit(bot=getattr(message, "bot", None), outcome=outcome),
+            label="referral_notify",
+        )
 
     alert_chat_id = _resolve_admin_alert_target(settings)
     if user is not None and alert_chat_id is not None and message.bot is not None:
@@ -451,12 +572,15 @@ async def handle_start(
             f"🆔 User ID: <code>{user.id}</code>\n"
             f"🕒 Time: <code>{ts}</code>"
         )
-        await send_with_flood_guard(
-            lambda: bot_ref.send_message(chat_id=alert_chat_id, text=alert_text),
-            scope="admin_alert",
-            chat_id=alert_chat_id,
-            max_wait_seconds=3.0,
-            retry_once=False,
+        _spawn_start_bg(
+            send_with_flood_guard(
+                lambda: bot_ref.send_message(chat_id=alert_chat_id, text=alert_text),
+                scope="admin_alert",
+                chat_id=alert_chat_id,
+                max_wait_seconds=3.0,
+                retry_once=False,
+            ),
+            label="admin_start_alert",
         )
 
     if not is_group:
@@ -475,7 +599,10 @@ async def handle_start(
         referral_confirmation=referral_confirmation,
         message=message,
         bot=message.bot,
+        redis_client=redis_client,
     )
+    # Yield one event-loop tick so zero-latency mock notifications settle without blocking slow I/O.
+    await asyncio.sleep(0)
 
 
 @router.message(GroupBotMentionFilter())
@@ -508,6 +635,7 @@ async def handle_group_mention(
         is_group=True,
         message=message,
         bot=message.bot,
+        redis_client=redis_client,
     )
 
 
@@ -545,6 +673,7 @@ async def handle_bot_added_to_group(
         greeting_name=target_name,
         is_group=True,
         bot=bot,
+        redis_client=redis_client,
     )
 
 

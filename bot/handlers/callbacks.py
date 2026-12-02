@@ -2,12 +2,14 @@
 
 import asyncio
 import contextlib
+import inspect
 from collections.abc import Coroutine
 from typing import Any
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from redis.asyncio import Redis
 
 from bot.keyboards.media import (
     build_cancel_keyboard,
@@ -24,6 +26,7 @@ from bot.ui.messages import (
 from bot.ui.progress import ProgressStage, format_progress_text
 from core.errors.taxonomy import MediaSaveoError
 from core.logging import bind_request_context, clear_request_context
+from core.queue.job_queue import CANCEL_MARKUP_KEY_PREFIX
 
 router = Router(name="callbacks")
 _BG_CB_TASKS: set[asyncio.Task[Any]] = set()
@@ -76,6 +79,7 @@ async def handle_media_callback(
     callback: CallbackQuery,
     callback_store: CallbackStore | None = None,
     job_service: BotJobService | None = None,
+    redis_client: Redis | None = None,
 ) -> None:
     """Handle paginated selection, format choice, back navigation, and cancellation."""
     if not isinstance(callback.message, Message):
@@ -124,6 +128,7 @@ async def handle_media_callback(
             payload=payload,
             callback_store=callback_store,
             job_service=job_service,
+            redis_client=redis_client,
         )
     finally:
         clear_request_context()
@@ -136,6 +141,7 @@ async def _dispatch_callback_payload(
     payload: CallbackPayload,
     callback_store: CallbackStore,
     job_service: BotJobService,
+    redis_client: Redis | None = None,
 ) -> None:
     if payload.action == "noop":
         _fire_bg_cb(_safe_answer_callback(callback))
@@ -173,7 +179,7 @@ async def _dispatch_callback_payload(
         try:
             enqueue_direct = getattr(job_service, "enqueue_direct_download", None)
             if callable(enqueue_direct):
-                await enqueue_direct(
+                new_job_id = await enqueue_direct(
                     user_id=payload.user_id,
                     chat_id=message.chat.id,
                     status_message_id=status_msg.message_id,
@@ -181,6 +187,24 @@ async def _dispatch_callback_payload(
                     prefer_audio=(fmt_sig == "mp3_audio"),
                     format_signature=fmt_sig,
                 )
+                wait_kb = await build_cancel_keyboard(
+                    store=callback_store,
+                    user_id=payload.user_id,
+                    job_id=str(new_job_id),
+                )
+                if redis_client is not None and wait_kb.inline_keyboard[0][0].callback_data:
+                    with contextlib.suppress(Exception):
+                        await redis_client.set(
+                            f"{CANCEL_MARKUP_KEY_PREFIX}{new_job_id}",
+                            wait_kb.inline_keyboard[0][0].callback_data,
+                            ex=3600,
+                        )
+                edit_markup = getattr(status_msg, "edit_reply_markup", None)
+                if callable(edit_markup):
+                    with contextlib.suppress(TelegramBadRequest, TelegramNetworkError):
+                        edit_res = edit_markup(reply_markup=wait_kb)
+                        if inspect.isawaitable(edit_res):
+                            await edit_res
         except MediaSaveoError as exc:
             await _safe_edit_callback_message(status_msg, build_error_card(exc.user_message))
         except Exception:
@@ -267,6 +291,13 @@ async def _dispatch_callback_payload(
             user_id=payload.user_id,
             job_id=payload.job_id,
         )
+        if redis_client is not None and wait_kb.inline_keyboard[0][0].callback_data:
+            with contextlib.suppress(Exception):
+                await redis_client.set(
+                    f"{CANCEL_MARKUP_KEY_PREFIX}{payload.job_id}",
+                    wait_kb.inline_keyboard[0][0].callback_data,
+                    ex=3600,
+                )
 
         await _safe_edit_callback_message(
             message,

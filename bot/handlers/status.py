@@ -10,7 +10,7 @@ from bot.ui.messages import build_status_card
 router = Router(name="status")
 
 
-@router.message(Command("status"))
+@router.message(Command("status", "jobs"))
 async def handle_status(
     message: Message,
     job_service: BotJobService | None = None,

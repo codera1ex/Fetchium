@@ -2,6 +2,7 @@
 
 import contextlib
 import inspect
+import json
 import time
 from collections.abc import Awaitable, Iterable
 from datetime import UTC, datetime
@@ -20,6 +21,8 @@ RUNTIME_STARTUP_KEY_PREFIX = "runtime:started_at:"
 WORKER_HEARTBEAT_KEY_PREFIX = "runtime:heartbeat:"
 SINGLEFLIGHT_KEY_PREFIX = "singleflight:"
 RATE_LIMIT_KEY_PREFIX = "ratelimit:user:"
+ACTIVE_JOB_META_PREFIX = "active_job_meta:"
+CANCEL_MARKUP_KEY_PREFIX = "cancel_kb:"
 PROVIDER_DISABLED_KEY = "provider:disabled"
 DISCOVERY_CACHE_KEY_PREFIX = "cache:discovery:"
 REDIRECT_CACHE_KEY_PREFIX = "cache:redirect:"
@@ -264,6 +267,83 @@ class RedisJobQueue:
         """Return True if cancellation was requested for job_id."""
         return bool(await self._redis.get(self._cancel_key(job_id)))
 
+    async def register_active_job(
+        self,
+        *,
+        job_id: str,
+        user_id: int,
+        chat_id: int,
+        title: str,
+        stage: str = "Queued",
+        status_message_id: int | None = None,
+        url_hash: str | None = None,
+        ttl_seconds: int = 3600,
+    ) -> None:
+        """Persist lightweight active-job metadata for direct-mode /status & /cancel."""
+        payload = {
+            "job_id": job_id,
+            "user_id": user_id,
+            "chat_id": chat_id,
+            "title": title,
+            "stage": stage,
+            "status_message_id": status_message_id,
+            "url_hash": url_hash,
+        }
+        with contextlib.suppress(Exception):
+            await self._redis.set(
+                f"{ACTIVE_JOB_META_PREFIX}{job_id}",
+                json.dumps(payload),
+                ex=ttl_seconds,
+            )
+
+    async def update_active_job_stage(
+        self, *, job_id: str, stage: str, ttl_seconds: int = 3600
+    ) -> None:
+        """Update stage label for an active job stored in Redis."""
+        key = f"{ACTIVE_JOB_META_PREFIX}{job_id}"
+        with contextlib.suppress(Exception):
+            raw = await self._redis.get(key)
+            if not raw:
+                return
+            data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+            if isinstance(data, dict):
+                data["stage"] = stage
+                await self._redis.set(key, json.dumps(data), ex=ttl_seconds)
+
+    async def get_active_job_meta(self, job_id: str) -> dict[str, Any] | None:
+        """Return tracked Redis metadata for an active job, if present."""
+        with contextlib.suppress(Exception):
+            raw = await self._redis.get(f"{ACTIVE_JOB_META_PREFIX}{job_id}")
+            if not raw:
+                return None
+            data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+            if isinstance(data, dict):
+                return data
+        return None
+
+    async def set_cancel_callback_data(
+        self,
+        *,
+        job_id: str,
+        callback_data: str,
+        ttl_seconds: int = 3600,
+    ) -> None:
+        """Store a job's Cancel button callback_data so worker progress edits preserve it."""
+        with contextlib.suppress(Exception):
+            await self._redis.set(
+                f"{CANCEL_MARKUP_KEY_PREFIX}{job_id}",
+                callback_data,
+                ex=ttl_seconds,
+            )
+
+    async def get_cancel_callback_data(self, job_id: str) -> str | None:
+        """Retrieve a job's stored Cancel button callback_data, if any."""
+        with contextlib.suppress(Exception):
+            raw = await self._redis.get(f"{CANCEL_MARKUP_KEY_PREFIX}{job_id}")
+            if raw:
+                return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        return None
+
     async def record_runtime_startup(
         self,
         component: str,
@@ -471,7 +551,12 @@ class RedisJobQueue:
         keep_discovery_cache: bool = False,
     ) -> None:
         """Immediately purge Redis job state, callback tokens, and optional cache keys."""
-        keys_to_delete: list[str] = [] if keep_cancel_flag else [self._cancel_key(job_id)]
+        keys_to_delete: list[str] = [
+            f"{ACTIVE_JOB_META_PREFIX}{job_id}",
+            f"{CANCEL_MARKUP_KEY_PREFIX}{job_id}",
+        ]
+        if not keep_cancel_flag:
+            keys_to_delete.append(self._cancel_key(job_id))
 
         token_set_key = f"cb_job:{job_id}"
         if hasattr(self._redis, "smembers"):
@@ -522,17 +607,19 @@ class RedisJobQueue:
                 with contextlib.suppress(Exception):
                     await self._redis.delete(k)
 
-    async def purge_stale_cache_keys(self) -> int:
-        """Remove any leftover discovery, redirect, or file_id cache keys from Redis."""
+    async def purge_stale_cache_keys(self, *, include_fileid_cache: bool = False) -> int:
+        """Remove stale discovery/redirect keys while preserving reusable file_id caches."""
         scan_fn = getattr(self._redis, "scan_iter", None)
         if not callable(scan_fn) or not hasattr(self._redis, "delete"):
             return 0
-        removed = 0
-        for pattern in (
+        patterns: list[str] = [
             f"{DISCOVERY_CACHE_KEY_PREFIX}*",
             f"{REDIRECT_CACHE_KEY_PREFIX}*",
-            "cache:fileid:*",
-        ):
+        ]
+        if include_fileid_cache:
+            patterns.append("cache:fileid:*")
+        removed = 0
+        for pattern in patterns:
             with contextlib.suppress(Exception):
                 async for key in scan_fn(match=pattern):
                     await self._redis.delete(str(key))

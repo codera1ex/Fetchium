@@ -5,7 +5,6 @@ import contextlib
 import inspect
 import shutil
 import time
-from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -143,7 +142,9 @@ async def process_media_task(
     item_source_url = task.source_url or ""
     normalized_url = task.source_url or ""
 
-    def _spawn_bg(coro: Coroutine[Any, Any, Any]) -> None:
+    def _spawn_bg(coro: object) -> None:
+        if not inspect.iscoroutine(coro):
+            return
         bg: asyncio.Task[Any] = asyncio.create_task(coro)
         bg_tasks.add(bg)
         bg.add_done_callback(bg_tasks.discard)
@@ -227,6 +228,9 @@ async def process_media_task(
         if completed:
             await queue.publish_progress(event)
         else:
+            upd_stage = getattr(queue, "update_active_job_stage", None)
+            if callable(upd_stage):
+                _spawn_bg(upd_stage(job_id=task.job_id, stage=stage))
             _spawn_bg(queue.publish_progress(event))
 
     try:
@@ -929,6 +933,10 @@ async def process_media_task(
         )
 
     except JobCancelledError:
+        with contextlib.suppress(Exception):
+            upd_res = job_repo.update_status(job_id=job_uuid, status="CANCELLED")
+            if inspect.isawaitable(upd_res):
+                await upd_res
         reason = await queue.get_cancel_reason(task.job_id)
         if reason == "superseded":
             sup_msg = "Superseded by your newer link. Only the latest link runs."
@@ -936,6 +944,16 @@ async def process_media_task(
         else:
             await _emit("Cancelled", detail="Cancelled at user request.", completed=True)
     except MediaSaveoError as exc:
+        if exc.code == ErrorCode.JOB_TIMEOUT:
+            with contextlib.suppress(Exception):
+                upd_res = job_repo.update_status(
+                    job_id=job_uuid,
+                    status="TIMED_OUT",
+                    error_code=exc.code.value,
+                    error_message=str(exc),
+                )
+                if inspect.isawaitable(upd_res):
+                    await upd_res
         await record_daily_download(
             getattr(queue, "_redis", None),
             success=False,
@@ -948,7 +966,8 @@ async def process_media_task(
             error_code=exc.code.value,
             error=str(exc),
         )
-        await _emit("Failed", detail=exc.user_message, completed=True)
+        final_stage = "Timed Out" if exc.code == ErrorCode.JOB_TIMEOUT else "Failed"
+        await _emit(final_stage, detail=exc.user_message, completed=True)
     except Exception:
         await record_daily_download(
             getattr(queue, "_redis", None),
@@ -1035,7 +1054,11 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
             ),
         )
 
-    media_cache = TwoTierMediaCache(redis_client=redis_client, repo=cache_repo)
+    media_cache = TwoTierMediaCache(
+        redis_client=redis_client,
+        repo=cache_repo,
+        ttl_seconds=settings.media_cache_ttl_days * 86_400,
+    )
     delivery_router = HybridDeliveryRouter(
         transport=AiogramDeliveryTransport(
             bot, upload_timeout_seconds=settings.bot_api_upload_timeout_seconds
@@ -1165,6 +1188,11 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                 await asyncio.gather(*autodelete_tasks, return_exceptions=True)
         if mtproto is not None:
             await mtproto.close()
+        with contextlib.suppress(Exception):
+            tb_prov = registry.get_by_id("terabox")
+            aclose_fn = getattr(tb_prov, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
         await bot.session.close()
         await close_shared_http_client()
         await close_redis_client()

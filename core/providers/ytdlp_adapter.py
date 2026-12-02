@@ -5,6 +5,7 @@ import contextlib
 import importlib.util
 import re
 import shutil
+import threading
 import time
 from collections.abc import Sequence
 from contextvars import ContextVar
@@ -437,8 +438,10 @@ def is_youtube_bot_check_error(exc: Exception) -> bool:
 
 
 def is_transient_range_or_conn_error(exc: Exception) -> bool:
-    """Return True for chunked-range, reset, fragment, stall, or timeout download errors."""
-    if isinstance(exc, (TimeoutError, ConnectionResetError)):
+    """Return True for chunked-range, reset, fragment, or stall errors (never hard timeouts)."""
+    if isinstance(exc, TimeoutError):
+        return False
+    if isinstance(exc, ConnectionResetError):
         return True
     if is_cloudflare_or_bot_403_error(exc) or is_youtube_bot_check_error(exc):
         return False
@@ -704,6 +707,10 @@ class YtDlpAdapter(BaseProviderAdapter):
             f"ytdlp_download_metadata_{id(self)}",
             default=None,
         )
+        self._download_abort_var: ContextVar[threading.Event | None] = ContextVar(
+            f"ytdlp_download_abort_{id(self)}",
+            default=None,
+        )
         self._operator_po_token: str | None = _clean_optional_config_str(operator_po_token)
         self._operator_youtube_proxy_url: str | None = _clean_optional_config_str(
             operator_youtube_proxy_url
@@ -838,10 +845,16 @@ class YtDlpAdapter(BaseProviderAdapter):
             except SSRFError as exc:
                 raise yt_dlp.utils.DownloadError(f"SSRF_BLOCKED: {exc}") from exc
 
+        def _guard_abort() -> None:
+            abort_ev = self._download_abort_var.get()
+            if abort_ev is not None and abort_ev.is_set():
+                raise yt_dlp.utils.DownloadCancelled("Download aborted by cancellation or timeout.")
+
         orig_urlopen = getattr(ydl, "urlopen", None)
         if callable(orig_urlopen):
 
             def guarded_urlopen(req: Any) -> Any:
+                _guard_abort()
                 req_url = req if isinstance(req, str) else getattr(req, "url", None)
                 _guard_url(req_url)
                 resp = orig_urlopen(req)
@@ -861,6 +874,7 @@ class YtDlpAdapter(BaseProviderAdapter):
         if director is not None and callable(orig_send):
 
             def guarded_send(req: Any) -> Any:
+                _guard_abort()
                 req_url = req if isinstance(req, str) else getattr(req, "url", None)
                 _guard_url(req_url)
                 resp = orig_send(req)
@@ -1430,6 +1444,9 @@ class YtDlpAdapter(BaseProviderAdapter):
 
         def _hook(data: dict[str, Any]) -> None:
             nonlocal last_hook_emit
+            abort_ev = self._download_abort_var.get()
+            if abort_ev is not None and abort_ev.is_set():
+                raise yt_dlp.utils.DownloadCancelled("Download aborted by cancellation or timeout.")
             if progress_cb is None:
                 return
             status = data.get("status")
@@ -1501,7 +1518,9 @@ class YtDlpAdapter(BaseProviderAdapter):
 
         async def _execute_attempt(attempt_opts: dict[str, Any]) -> Path:
             meta_bucket: dict[str, Any] = {}
-            token = self._download_metadata_var.set(meta_bucket)
+            abort_ev = threading.Event()
+            meta_token = self._download_metadata_var.set(meta_bucket)
+            abort_token = self._download_abort_var.set(abort_ev)
             try:
                 candidate = await asyncio.wait_for(
                     asyncio.to_thread(self._download_sync, download_url, attempt_opts),
@@ -1511,8 +1530,21 @@ class YtDlpAdapter(BaseProviderAdapter):
                 if metadata_out is not None and meta_bucket:
                     metadata_out.update(meta_bucket)
                 return resolved
+            except asyncio.CancelledError:
+                abort_ev.set()
+                _clean_partial_files(workspace_dir)
+                raise
+            except TimeoutError as to_exc:
+                abort_ev.set()
+                _clean_partial_files(workspace_dir)
+                raise MediaSaveoError(
+                    ErrorCode.JOB_TIMEOUT,
+                    "Media download timed out.",
+                ) from to_exc
             finally:
-                self._download_metadata_var.reset(token)
+                abort_ev.set()
+                self._download_abort_var.reset(abort_token)
+                self._download_metadata_var.reset(meta_token)
 
         def _resilient_fallback_selector() -> str:
             if request.selected_format.is_audio_only:

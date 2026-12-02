@@ -266,6 +266,7 @@ class OrchestratorJobService:
             superseded.append(jid)
 
         list_redis_active = getattr(self._queue, "list_active_user_jobs", None)
+        get_meta_fn = getattr(self._queue, "get_active_job_meta", None)
         if callable(list_redis_active):
             with contextlib.suppress(Exception):
                 raw_ids = list_redis_active(user_id=user_id)
@@ -274,14 +275,40 @@ class OrchestratorJobService:
                     jid = str(rjid)
                     if jid in seen_ids or (exclude_job_id is not None and jid == exclude_job_id):
                         continue
+                    seen_ids.add(jid)
+                    meta: dict[str, Any] | None = None
+                    if callable(get_meta_fn):
+                        meta_res = get_meta_fn(jid)
+                        meta = await meta_res if inspect.isawaitable(meta_res) else meta_res
                     with contextlib.suppress(Exception):
                         sup_res = self._queue.request_cancel(jid, reason="superseded")
                         if inspect.isawaitable(sup_res):
                             await sup_res
+                    await self._purge_job_records(
+                        job_id=jid,
+                        url_hash=meta.get("url_hash") if isinstance(meta, dict) else None,
+                        keep_cancel_flag=True,
+                    )
                     with contextlib.suppress(Exception):
                         rel_res = self._queue.release_user_slot(user_id=user_id, job_id=jid)
                         if inspect.isawaitable(rel_res):
                             await rel_res
+                    if publish_events and isinstance(meta, dict) and meta.get("status_message_id"):
+                        with contextlib.suppress(Exception):
+                            pub_res = self._queue.publish_progress(
+                                ProgressEvent(
+                                    job_id=jid,
+                                    chat_id=int(meta["chat_id"]),
+                                    message_id=int(meta["status_message_id"]),
+                                    stage="Superseded",
+                                    detail=(
+                                        "Superseded by your newer link. Only the latest link runs."
+                                    ),
+                                    completed=True,
+                                )
+                            )
+                            if inspect.isawaitable(pub_res):
+                                await pub_res
                     superseded.append(jid)
         return superseded
 
@@ -634,6 +661,7 @@ class OrchestratorJobService:
         job_uuid = uuid4()
         job_id = str(job_uuid)
         req_id = bind_request_context(request_id=current_request_id(), job_id=job_id)
+        redacted_title = redact_url(target_url)
 
         async def _upsert_bg() -> None:
             with contextlib.suppress(Exception):
@@ -656,6 +684,19 @@ class OrchestratorJobService:
             )
 
         sig = format_signature or ("mp3_audio" if prefer_audio else "auto_720p_50mb")
+        reg_fn = getattr(self._queue, "register_active_job", None)
+        if callable(reg_fn):
+            reg_res = reg_fn(
+                job_id=job_id,
+                user_id=user_id,
+                chat_id=chat_id,
+                title=redacted_title,
+                stage="Queued",
+                status_message_id=status_message_id,
+                url_hash=target_hash,
+            )
+            if inspect.isawaitable(reg_res):
+                await reg_res
         try:
             await self._queue.enqueue_processing(
                 ProcessingTask(
@@ -699,12 +740,30 @@ class OrchestratorJobService:
 
     async def cancel_job(self, *, user_id: int, job_id: str) -> bool:
         job = await self._job_repo.get_owned_job(job_id=UUID(job_id), user_id=user_id)
-        if job is None:
+        get_meta_fn = getattr(self._queue, "get_active_job_meta", None)
+        meta: dict[str, Any] | None = None
+        if job is None and callable(get_meta_fn):
+            meta_res = get_meta_fn(job_id)
+            meta = await meta_res if inspect.isawaitable(meta_res) else meta_res
+        if job is None and (not isinstance(meta, dict) or meta.get("user_id") != user_id):
             return False
+
         await self._queue.request_cancel(job_id)
+        if job is not None:
+            update_fn = getattr(self._job_repo, "update_status", None)
+            if callable(update_fn):
+                with contextlib.suppress(Exception):
+                    upd = update_fn(job_id=UUID(job_id), status="CANCELLED")
+                    if inspect.isawaitable(upd):
+                        await upd
+        url_hash = (
+            getattr(job, "url_hash", None)
+            if job is not None
+            else (meta.get("url_hash") if isinstance(meta, dict) else None)
+        )
         await self._purge_job_records(
             job_id=job_id,
-            url_hash=getattr(job, "url_hash", None),
+            url_hash=url_hash,
             keep_cancel_flag=True,
         )
         await self._queue.release_user_slot(user_id=user_id, job_id=job_id)
@@ -712,8 +771,10 @@ class OrchestratorJobService:
 
     async def cancel_all_user_jobs(self, *, user_id: int) -> int:
         active = await self._job_repo.list_active_user_jobs(user_id=user_id)
+        cancelled_ids: set[str] = set()
         for job in active:
             jid = str(job.id)
+            cancelled_ids.add(jid)
             await self._queue.request_cancel(jid)
             await self._purge_job_records(
                 job_id=jid,
@@ -721,15 +782,55 @@ class OrchestratorJobService:
                 keep_cancel_flag=True,
             )
             await self._queue.release_user_slot(user_id=user_id, job_id=jid)
-        return len(active)
+
+        list_redis_ids = getattr(self._queue, "list_active_user_jobs", None)
+        get_meta_fn = getattr(self._queue, "get_active_job_meta", None)
+        if callable(list_redis_ids):
+            redis_res = list_redis_ids(user_id=user_id)
+            redis_jids = await redis_res if inspect.isawaitable(redis_res) else list(redis_res)
+            for jid in redis_jids:
+                if jid in cancelled_ids:
+                    continue
+                cancelled_ids.add(jid)
+                url_hash = None
+                if callable(get_meta_fn):
+                    meta_res = get_meta_fn(jid)
+                    meta = await meta_res if inspect.isawaitable(meta_res) else meta_res
+                    if isinstance(meta, dict):
+                        url_hash = meta.get("url_hash")
+                await self._queue.request_cancel(jid)
+                await self._purge_job_records(
+                    job_id=jid,
+                    url_hash=url_hash,
+                    keep_cancel_flag=True,
+                )
+                await self._queue.release_user_slot(user_id=user_id, job_id=jid)
+        return len(cancelled_ids)
 
     async def list_user_jobs(self, *, user_id: int) -> list[JobStatusSnapshot]:
         active = await self._job_repo.list_active_user_jobs(user_id=user_id)
-        return [
-            JobStatusSnapshot(
+        snapshots: dict[str, JobStatusSnapshot] = {
+            str(job.id): JobStatusSnapshot(
                 job_id=str(job.id),
                 title=job.normalized_url,
                 stage=job.status.title(),
             )
             for job in active
-        ]
+        }
+        list_redis_ids = getattr(self._queue, "list_active_user_jobs", None)
+        get_meta_fn = getattr(self._queue, "get_active_job_meta", None)
+        if callable(list_redis_ids) and callable(get_meta_fn):
+            redis_res = list_redis_ids(user_id=user_id)
+            redis_jids = await redis_res if inspect.isawaitable(redis_res) else list(redis_res)
+            for jid in redis_jids:
+                if jid in snapshots:
+                    continue
+                meta_res = get_meta_fn(jid)
+                meta = await meta_res if inspect.isawaitable(meta_res) else meta_res
+                if isinstance(meta, dict):
+                    snapshots[jid] = JobStatusSnapshot(
+                        job_id=jid,
+                        title=str(meta.get("title") or "Direct download"),
+                        stage=str(meta.get("stage") or "Queued"),
+                    )
+        return list(snapshots.values())

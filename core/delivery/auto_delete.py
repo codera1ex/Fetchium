@@ -38,6 +38,55 @@ async def schedule_message_autodelete(
     )
 
 
+async def fetch_due_autodeletes(
+    redis_client: Redis | None,
+    *,
+    now_ts: float | None = None,
+) -> list[tuple[str, AutoDeleteEntry]]:
+    """Fetch due auto-delete entries WITHOUT deleting them from Redis yet."""
+    if redis_client is None:
+        return []
+    current = now_ts if now_ts is not None else time.time()
+    raw_items = await cast(
+        Awaitable[list[str]],
+        redis_client.zrangebyscore(AUTODELETE_ZSET_KEY, "-inf", current),
+    )
+    if not raw_items:
+        return []
+    entries: list[tuple[str, AutoDeleteEntry]] = []
+    for raw in raw_items:
+        raw_str = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        try:
+            entries.append((raw_str, AutoDeleteEntry.model_validate_json(raw_str)))
+        except Exception:
+            await ack_autodelete(redis_client, raw_str)
+    return entries
+
+
+async def ack_autodelete(redis_client: Redis | None, raw_member: str) -> None:
+    """Remove a processed or permanently invalid auto-delete entry from Redis."""
+    if redis_client is None:
+        return
+    await cast(Awaitable[int], redis_client.zrem(AUTODELETE_ZSET_KEY, raw_member))
+
+
+async def reschedule_autodelete(
+    redis_client: Redis | None,
+    raw_member: str,
+    *,
+    delay_seconds: float,
+    now_ts: float | None = None,
+) -> None:
+    """Defer retry of a transiently failed auto-delete entry in Redis ZSET."""
+    if redis_client is None:
+        return
+    current = now_ts if now_ts is not None else time.time()
+    await cast(
+        Awaitable[int],
+        redis_client.zadd(AUTODELETE_ZSET_KEY, {raw_member: current + max(1.0, delay_seconds)}),
+    )
+
+
 async def pop_due_autodeletes(
     redis_client: Redis | None,
     *,

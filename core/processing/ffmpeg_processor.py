@@ -46,10 +46,17 @@ async def default_subprocess_runner(
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+    except asyncio.CancelledError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        raise
     except TimeoutError as exc:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
-        await proc.wait()
+        with contextlib.suppress(Exception):
+            await proc.wait()
         raise MediaSaveoError(
             ErrorCode.JOB_TIMEOUT,
             f"Subprocess timed out after {timeout_seconds}s: {cmd[0]}",

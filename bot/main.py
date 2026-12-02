@@ -8,6 +8,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from redis.asyncio import Redis
@@ -28,7 +29,12 @@ from core.providers.terabox_provider import TeraboxProvider
 from core.providers.webpage_fallback import close_shared_http_client, set_redirect_cache_redis
 from core.providers.ytdlp_adapter import YtDlpAdapter, log_ytdlp_js_startup_status
 from core.queue.circuit_breaker import ProviderCircuitBreaker
-from core.queue.job_queue import PROGRESS_CHANNEL, ProgressEvent, RedisJobQueue
+from core.queue.job_queue import (
+    CANCEL_MARKUP_KEY_PREFIX,
+    PROGRESS_CHANNEL,
+    ProgressEvent,
+    RedisJobQueue,
+)
 from core.queue.redis_client import close_redis_client, get_redis_client_from_settings
 from core.runtime import install_shutdown_signals
 from core.security.cookies import log_cookies_startup_status
@@ -50,6 +56,7 @@ async def _progress_listener(
     """Subscribe to worker ProgressEvents and update concise throttled status cards."""
     logger = get_logger("bot.progress_listener")
     updaters: dict[str, ThrottledProgressUpdater] = {}
+    cancel_markups: dict[str, InlineKeyboardMarkup] = {}
     stage_map = {
         "Discovering": ProgressStage.DISCOVERING,
         "Downloading": ProgressStage.DOWNLOADING,
@@ -66,6 +73,7 @@ async def _progress_listener(
                 event = ProgressEvent.model_validate_json(str(message["data"]))
                 if event.completed:
                     updaters.pop(event.job_id, None)
+                    cancel_markups.pop(event.job_id, None)
                     if event.stage == "Completed":
                         with contextlib.suppress(
                             TelegramBadRequest,
@@ -95,7 +103,7 @@ async def _progress_listener(
                                     f"<blockquote>{escape(event.detail)}</blockquote>"
                                 ),
                             )
-                    elif event.stage in {"Failed", "Cancelled"} and event.detail:
+                    elif event.stage in {"Failed", "Cancelled", "Timed Out"} and event.detail:
                         with contextlib.suppress(
                             TelegramBadRequest,
                             TelegramNetworkError,
@@ -119,12 +127,29 @@ async def _progress_listener(
                     )
                     updaters[event.job_id] = updater
 
+                cancel_kb = cancel_markups.get(event.job_id)
+                if cancel_kb is None:
+                    with contextlib.suppress(Exception):
+                        raw_cb = await redis_client.get(f"{CANCEL_MARKUP_KEY_PREFIX}{event.job_id}")
+                        if raw_cb:
+                            cb_str = (
+                                raw_cb.decode("utf-8") if isinstance(raw_cb, bytes) else str(raw_cb)
+                            )
+                            if cb_str:
+                                cancel_kb = InlineKeyboardMarkup(
+                                    inline_keyboard=[
+                                        [InlineKeyboardButton(text="Cancel", callback_data=cb_str)]
+                                    ]
+                                )
+                                cancel_markups[event.job_id] = cancel_kb
+
                 mapped_stage = stage_map.get(event.stage, ProgressStage.DOWNLOADING)
                 await updater.update(
                     stage=mapped_stage,
                     title=event.title,
                     percent=event.percent,
                     detail=event.detail,
+                    reply_markup=cancel_kb,
                 )
         except asyncio.CancelledError:
             raise

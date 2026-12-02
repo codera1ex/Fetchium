@@ -136,7 +136,7 @@ class JobRepository:
             values["error_code"] = error_code
         if error_message is not None:
             values["error_message"] = error_message
-        if status in {"COMPLETED", "FAILED", "CANCELLED"}:
+        if status in {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"}:
             values["completed_at"] = datetime.now(UTC)
 
         async with self._session_factory() as session:
