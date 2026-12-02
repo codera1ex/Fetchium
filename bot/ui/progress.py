@@ -20,6 +20,14 @@ class ProgressStage(StrEnum):
     UPLOADING = "Uploading"
 
 
+STATIC_PLEASE_WAIT_TEXT = "⏳ <b>Please wait...</b>"
+
+
+def build_please_wait_message() -> str:
+    """Return the static waiting status text shown while a media job runs."""
+    return STATIC_PLEASE_WAIT_TEXT
+
+
 def render_progress_bar(percent: float | None, width: int = 10) -> str:
     """Render a compact Unicode progress bar."""
     if percent is None:

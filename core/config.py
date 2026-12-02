@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     admin_alert_chat_id: int | None = None
     admin_contact_username: str | None = None
 
+    # Automated PostgreSQL Backups
+    backup_dir: Path = Path("/home/RAGHU/backups")
+    backup_chat_id: int | None = None
+
     # Force-Join Channel Gate & Optional Stickers
     force_join_channel_id: str | None = None
     force_join_channel_url: str | None = None
@@ -135,6 +139,7 @@ class Settings(BaseSettings):
         "mtproto_dump_chat_id",
         "admin_alert_chat_id",
         "admin_contact_username",
+        "backup_chat_id",
         "force_join_channel_id",
         "force_join_channel_url",
         "sticker_welcome_id",
@@ -167,6 +172,20 @@ class Settings(BaseSettings):
                 cleaned = cleaned[1:-1].strip()
             if not cleaned:
                 return None
+            return str(Path(cleaned).expanduser()) if cleaned.startswith("~") else cleaned
+        return value
+
+    @field_validator("backup_dir", mode="before")
+    @classmethod
+    def _normalize_backup_dir(cls, value: Any) -> Any:
+        if value is None:
+            return Path("/home/RAGHU/backups")
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+                cleaned = cleaned[1:-1].strip()
+            if not cleaned:
+                return Path("/home/RAGHU/backups")
             return str(Path(cleaned).expanduser()) if cleaned.startswith("~") else cleaned
         return value
 

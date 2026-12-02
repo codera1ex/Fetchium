@@ -18,7 +18,7 @@ from aiogram.exceptions import (
 )
 from redis.asyncio import Redis
 
-from core.config import get_settings
+from core.config import Settings, get_settings
 from core.delivery.auto_delete import (
     ack_autodelete,
     fetch_due_autodeletes,
@@ -30,6 +30,15 @@ from core.logging import configure_logging, get_logger
 from core.queue.job_queue import RedisJobQueue
 from core.queue.redis_client import close_redis_client, get_redis_client_from_settings
 from core.runtime import install_shutdown_signals
+from database.backup import (
+    DAILY_BACKUP_INTERVAL_SECONDS,
+    DAILY_BACKUP_LAST_RUN_KEY,
+    DAILY_BACKUP_LOCK_KEY,
+    BackupArtifact,
+    create_postgres_backup,
+    resolve_backup_chat_id,
+    send_backup_document,
+)
 from database.repositories.cache_repo import MediaCacheRepository
 from database.repositories.job_repo import JobRepository
 from database.session import create_session_factory, create_warm_engine_from_settings
@@ -163,6 +172,85 @@ async def purge_orphaned_db_records(
     return jobs_purged, cache_rows_purged, redis_keys_purged
 
 
+async def _is_daily_backup_due(redis_client: Redis | None, *, current_ts: float) -> bool:
+    if redis_client is None:
+        return True
+    raw = await redis_client.get(DAILY_BACKUP_LAST_RUN_KEY)
+    if raw is None:
+        return True
+    raw_str = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+    try:
+        last_ts = float(raw_str)
+    except ValueError:
+        return False
+    return (current_ts - last_ts) >= DAILY_BACKUP_INTERVAL_SECONDS
+
+
+async def maybe_run_daily_backup(
+    *,
+    bot: Bot,
+    redis_client: Redis | None,
+    settings: Settings,
+    now_ts: float | None = None,
+) -> BackupArtifact | None:
+    """Run one compressed PostgreSQL backup per 24h guarded by Redis lock keys."""
+    current_ts = now_ts if now_ts is not None else time.time()
+    if not await _is_daily_backup_due(redis_client, current_ts=current_ts):
+        return None
+
+    lock_acquired = True
+    if redis_client is not None:
+        lock_acquired = bool(
+            await redis_client.set(
+                DAILY_BACKUP_LOCK_KEY,
+                str(int(current_ts)),
+                ex=600,
+                nx=True,
+            )
+        )
+    if not lock_acquired:
+        return None
+
+    try:
+        if not await _is_daily_backup_due(redis_client, current_ts=current_ts):
+            return None
+
+        artifact = await create_postgres_backup(
+            database_url=settings.database_url,
+            backup_dir=settings.backup_dir,
+        )
+        if redis_client is not None:
+            await redis_client.set(
+                DAILY_BACKUP_LAST_RUN_KEY,
+                str(int(current_ts)),
+                ex=DAILY_BACKUP_INTERVAL_SECONDS,
+            )
+
+        dest_chat_id = resolve_backup_chat_id(settings)
+        if dest_chat_id is not None:
+            try:
+                await send_backup_document(
+                    bot=bot,
+                    chat_id=dest_chat_id,
+                    artifact=artifact,
+                    trigger_label="Daily Auto",
+                )
+            except (TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError):
+                logger.exception("daily_backup_telegram_upload_failed", chat_id=dest_chat_id)
+        logger.info(
+            "daily_postgres_backup_completed",
+            file=artifact.file_path.name,
+            size_bytes=artifact.size_bytes,
+            pruned_count=artifact.pruned_count,
+            chat_id=dest_chat_id,
+        )
+        return artifact
+    finally:
+        if redis_client is not None:
+            with contextlib.suppress(Exception):
+                await redis_client.delete(DAILY_BACKUP_LOCK_KEY)
+
+
 async def run_cleanup_worker(interval_seconds: int = 900) -> None:
     """Periodically reap orphaned workspaces, stale DB/Redis metadata, and auto-deletes."""
     settings = get_settings()
@@ -183,11 +271,24 @@ async def run_cleanup_worker(interval_seconds: int = 900) -> None:
 
     logger.info("cleanup_worker_started", interval_seconds=interval_seconds)
     last_reap_at = 0.0
+    last_backup_check_at = 0.0
+    backup_check_interval = 60.0
     try:
         while not stop_event.is_set():
             try:
                 await process_due_autodeletes(bot, redis_client)
                 now = time.monotonic()
+                if (now - last_backup_check_at) >= backup_check_interval:
+                    last_backup_check_at = now
+                    try:
+                        await maybe_run_daily_backup(
+                            bot=bot,
+                            redis_client=redis_client,
+                            settings=settings,
+                        )
+                    except Exception:
+                        logger.exception("daily_backup_check_failed")
+                        last_backup_check_at = now + 240.0
                 if (now - last_reap_at) >= interval_seconds:
                     removed = reap_orphaned_workspaces(
                         settings.job_temp_root,

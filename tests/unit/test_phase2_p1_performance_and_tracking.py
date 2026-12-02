@@ -12,7 +12,7 @@ import httpx
 import pytest
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import CommandObject
-from aiogram.types import FSInputFile, InlineKeyboardMarkup, Message
+from aiogram.types import FSInputFile, Message
 
 from bot.handlers.start_help import (
     _WELCOME_BANNER_FILE_ID_CACHE,
@@ -512,6 +512,8 @@ async def test_bug006_direct_mode_status_jobs_and_cancel_tracking(
         callback_store=cb_store,
         redis_client=redis,  # type: ignore[arg-type]
     )
+    assert "Please wait" in intake_msg.answer.call_args.args[0]
+    status_msg.edit_reply_markup.assert_not_awaited()
 
     # /status lists the active direct-mode download
     status_cmd = MagicMock(spec=Message)
@@ -536,7 +538,7 @@ async def test_bug006_direct_mode_status_jobs_and_cancel_tracking(
 
 
 @pytest.mark.asyncio
-async def test_bug008_progress_listener_preserves_cancel_keyboard() -> None:
+async def test_bug008_progress_listener_skips_intermediate_edits_and_finalizes() -> None:
     redis = _Phase2Redis()
     redis.kv[f"{CANCEL_MARKUP_KEY_PREFIX}job-btn-1"] = "cb:cancel_tok_1"
 
@@ -549,6 +551,16 @@ async def test_bug008_progress_listener_preserves_cancel_keyboard() -> None:
                 message_id=20,
                 stage="Downloading",
                 percent=25.0,
+            ).model_dump_json(),
+        },
+        {
+            "type": "message",
+            "data": ProgressEvent(
+                job_id="job-btn-1",
+                chat_id=10,
+                message_id=20,
+                stage="Uploading",
+                percent=80.0,
             ).model_dump_json(),
         },
         {
@@ -588,12 +600,10 @@ async def test_bug008_progress_listener_preserves_cancel_keyboard() -> None:
     with pytest.raises(asyncio.CancelledError):
         await _progress_listener(bot=bot, redis_client=fake_redis, min_interval_seconds=0.0)
 
-    assert bot.edit_message_text.await_count == 2
-    first_markup = bot.edit_message_text.call_args_list[0].kwargs["reply_markup"]
-    assert isinstance(first_markup, InlineKeyboardMarkup)
-    assert first_markup.inline_keyboard[0][0].callback_data == "cb:cancel_tok_1"
-    # Completed/Failed card removes inline Cancel button (reply_markup omitted)
-    assert "reply_markup" not in bot.edit_message_text.call_args_list[1].kwargs
+    # Zero edits for intermediate progress events; only terminal Failed card is edited
+    assert bot.edit_message_text.await_count == 1
+    assert "Upstream error" in bot.edit_message_text.call_args_list[0].kwargs["text"]
+    assert "reply_markup" not in bot.edit_message_text.call_args_list[0].kwargs
 
 
 @pytest.mark.asyncio

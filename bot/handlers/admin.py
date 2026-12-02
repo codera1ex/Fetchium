@@ -37,6 +37,13 @@ from core.providers.compatibility_registry import CompatibilityRegistry, Provide
 from core.queue.circuit_breaker import ProviderCircuitBreaker
 from core.queue.job_queue import sync_provider_disabled_state
 from core.security.cookies import validate_netscape_cookies_file
+from core.security.redactor import redact_sensitive_text
+from database.backup import (
+    DatabaseBackupError,
+    create_postgres_backup,
+    resolve_backup_chat_id,
+    send_backup_document,
+)
 from database.repositories.admin_repo import AdminRepository
 from database.repositories.referral_repo import (
     MIN_STAR_WITHDRAWAL,
@@ -68,6 +75,7 @@ _ADMIN_COMMAND_NAMES = (
     "cookies_status",
     "deductstars",
     "referrals",
+    "backupdb",
 )
 
 # In-memory fallback for pending broadcast drafts when Redis is unavailable (e.g., unit tests).
@@ -118,6 +126,7 @@ def _admin_menu_keyboard(paused: bool) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="⭐ Referrals & Stars", callback_data="adm:referrals"),
+                InlineKeyboardButton(text="💾 Backup DB Now", callback_data="adm:backupdb"),
             ],
         ]
     )
@@ -725,6 +734,108 @@ async def handle_admin_referrals(
     await message.answer(card)
 
 
+async def _run_and_send_admin_backup(
+    *,
+    target_message: Message,
+    bot: Bot | None,
+    uid: int,
+    command_label: str,
+    settings: Settings | None,
+    admin_repo: AdminRepository | None,
+) -> None:
+    """Create an async pg_dump backup, prune old dumps, and deliver .sql.gz via Telegram."""
+    if settings is None:
+        await target_message.answer("⚠️ Backup failed: application settings are unavailable.")
+        return
+
+    try:
+        artifact = await create_postgres_backup(
+            database_url=settings.database_url,
+            backup_dir=settings.backup_dir,
+        )
+    except DatabaseBackupError as exc:
+        logger.warning("admin_db_backup_failed", user_id=uid, detail=str(exc))
+        await target_message.answer(
+            "⚠️ <b>Database Backup Failed</b>\n"
+            f"<blockquote>{escape(redact_sensitive_text(str(exc)))}</blockquote>"
+        )
+        return
+    except Exception as exc:
+        logger.exception("admin_db_backup_unexpected_error", user_id=uid)
+        await target_message.answer(
+            "⚠️ <b>Database Backup Failed</b>\n"
+            f"<blockquote>{escape(redact_sensitive_text(str(exc)))}</blockquote>"
+        )
+        return
+
+    if admin_repo is not None and uid:
+        await admin_repo.record_audit_log(
+            admin_user_id=uid,
+            command=command_label,
+            payload={
+                "file": artifact.file_path.name,
+                "size_bytes": artifact.size_bytes,
+                "pruned_count": artifact.pruned_count,
+            },
+        )
+
+    dest_chat_id = resolve_backup_chat_id(settings, requesting_chat_id=target_message.chat.id)
+    sent_remotely = False
+    if bot is not None and dest_chat_id is not None:
+        await send_backup_document(
+            bot=bot,
+            chat_id=dest_chat_id,
+            artifact=artifact,
+            trigger_label="Manual Admin",
+        )
+        sent_remotely = dest_chat_id != target_message.chat.id
+    elif dest_chat_id == target_message.chat.id:
+        doc = FSInputFile(artifact.file_path, filename=artifact.file_path.name)
+        await target_message.answer_document(
+            document=doc,
+            caption=(
+                "💾 <b>PostgreSQL Database Backup</b> (<code>Manual Admin</code>)\n"
+                f"• File: <code>{escape(artifact.file_path.name)}</code>"
+            ),
+        )
+
+    if sent_remotely:
+        await target_message.answer(
+            "💾 <b>Database Backup Complete</b>\n"
+            "<blockquote>"
+            f"• <b>File:</b> <code>{escape(artifact.file_path.name)}</code>\n"
+            f"• <b>Saved in:</b> <code>{escape(str(settings.backup_dir))}</code>\n"
+            f"• <b>Sent to Chat:</b> <code>{dest_chat_id}</code>"
+            "</blockquote>"
+        )
+
+
+@privileged_router.message(Command("backupdb"))
+async def handle_admin_backup_db(
+    message: Message,
+    settings: Settings | None = None,
+    admin_repo: AdminRepository | None = None,
+    admin_user_ids: list[int] | None = None,
+) -> None:
+    """Create and send an on-demand compressed PostgreSQL backup to the admin or BACKUP_CHAT_ID."""
+    uid = message.from_user.id if message.from_user else None
+    if admin_user_ids is not None and not is_admin_user(uid, admin_user_ids):
+        logger.warning("unauthorized_admin_attempt", user_id=uid, command="/backupdb")
+        return
+    wait_notice = await message.answer("⏳ <b>Creating PostgreSQL database backup...</b>")
+    await _run_and_send_admin_backup(
+        target_message=message,
+        bot=getattr(message, "bot", None),
+        uid=uid or 0,
+        command_label="/backupdb",
+        settings=settings,
+        admin_repo=admin_repo,
+    )
+    if wait_notice is not None:
+        with contextlib.suppress(TelegramBadRequest, TelegramRetryAfter, Exception):
+            await wait_notice.delete()
+
+
 @privileged_router.message(Command("deductstars"))
 async def handle_admin_deduct_stars(
     message: Message,
@@ -1018,6 +1129,17 @@ async def handle_admin_callback(
         with contextlib.suppress(TelegramBadRequest):
             await callback.message.edit_text(card, reply_markup=_admin_menu_keyboard(paused))
         await callback.answer()
+        return
+    elif action == "backupdb":
+        await callback.answer("Creating PostgreSQL backup...")
+        await _run_and_send_admin_backup(
+            target_message=callback.message,
+            bot=bot_ref,
+            uid=uid,
+            command_label="cb:backupdb",
+            settings=settings,
+            admin_repo=admin_repo,
+        )
         return
 
     card = await _render_stats_card(

@@ -8,7 +8,6 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from redis.asyncio import Redis
@@ -17,7 +16,6 @@ from bot.dispatcher import create_dispatcher
 from bot.services.force_join import ForceJoinService
 from bot.services.orchestrator import OrchestratorJobService
 from bot.ui.messages import build_error_card
-from bot.ui.progress import ProgressStage, ThrottledProgressUpdater
 from bot.ui.stickers import send_optional_sticker
 from core.config import Settings, get_settings
 from core.logging import configure_logging, get_logger
@@ -30,7 +28,6 @@ from core.providers.webpage_fallback import close_shared_http_client, set_redire
 from core.providers.ytdlp_adapter import YtDlpAdapter, log_ytdlp_js_startup_status
 from core.queue.circuit_breaker import ProviderCircuitBreaker
 from core.queue.job_queue import (
-    CANCEL_MARKUP_KEY_PREFIX,
     PROGRESS_CHANNEL,
     ProgressEvent,
     RedisJobQueue,
@@ -50,19 +47,12 @@ async def _progress_listener(
     *,
     bot: Bot,
     redis_client: Redis,
-    min_interval_seconds: float,
+    min_interval_seconds: float = 3.0,
     success_sticker_id: str | None = None,
 ) -> None:
-    """Subscribe to worker ProgressEvents and update concise throttled status cards."""
+    """Subscribe to worker ProgressEvents and finalize status messages on completion/failure."""
+    _ = min_interval_seconds
     logger = get_logger("bot.progress_listener")
-    updaters: dict[str, ThrottledProgressUpdater] = {}
-    cancel_markups: dict[str, InlineKeyboardMarkup] = {}
-    stage_map = {
-        "Discovering": ProgressStage.DISCOVERING,
-        "Downloading": ProgressStage.DOWNLOADING,
-        "Remuxing": ProgressStage.REMUXING,
-        "Uploading": ProgressStage.UPLOADING,
-    }
     while True:
         pubsub = redis_client.pubsub()
         try:
@@ -71,86 +61,56 @@ async def _progress_listener(
                 if message.get("type") != "message":
                     continue
                 event = ProgressEvent.model_validate_json(str(message["data"]))
-                if event.completed:
-                    updaters.pop(event.job_id, None)
-                    cancel_markups.pop(event.job_id, None)
-                    if event.stage == "Completed":
-                        with contextlib.suppress(
-                            TelegramBadRequest,
-                            TelegramNetworkError,
-                            TelegramRetryAfter,
-                        ):
-                            await bot.delete_message(
-                                chat_id=event.chat_id,
-                                message_id=event.message_id,
-                            )
-                        await send_optional_sticker(
-                            bot,
-                            chat_id=event.chat_id,
-                            sticker_id=success_sticker_id,
-                        )
-                    elif event.stage == "Superseded" and event.detail:
-                        with contextlib.suppress(
-                            TelegramBadRequest,
-                            TelegramNetworkError,
-                            TelegramRetryAfter,
-                        ):
-                            await bot.edit_message_text(
-                                chat_id=event.chat_id,
-                                message_id=event.message_id,
-                                text=(
-                                    "🔄 <b>Replaced by Newer Link</b>\n\n"
-                                    f"<blockquote>{escape(event.detail)}</blockquote>"
-                                ),
-                            )
-                    elif event.stage in {"Failed", "Cancelled", "Timed Out"} and event.detail:
-                        with contextlib.suppress(
-                            TelegramBadRequest,
-                            TelegramNetworkError,
-                            TelegramRetryAfter,
-                        ):
-                            await bot.edit_message_text(
-                                chat_id=event.chat_id,
-                                message_id=event.message_id,
-                                text=build_error_card(event.detail),
-                            )
+                if not event.completed:
+                    # Keep the static "Please wait" message untouched (no intermediate edits).
                     continue
-
-                updater = updaters.get(event.job_id)
-                if updater is None:
-                    updater = ThrottledProgressUpdater(
+                if event.stage == "Completed":
+                    with contextlib.suppress(
+                        TelegramBadRequest,
+                        TelegramNetworkError,
+                        TelegramRetryAfter,
+                    ):
+                        await bot.delete_message(
+                            chat_id=event.chat_id,
+                            message_id=event.message_id,
+                        )
+                    await send_optional_sticker(
                         bot,
                         chat_id=event.chat_id,
-                        message_id=event.message_id,
-                        min_interval_seconds=min_interval_seconds,
-                        wait_on_retry_after=False,
+                        sticker_id=success_sticker_id,
                     )
-                    updaters[event.job_id] = updater
-
-                cancel_kb = cancel_markups.get(event.job_id)
-                if cancel_kb is None:
-                    with contextlib.suppress(Exception):
-                        raw_cb = await redis_client.get(f"{CANCEL_MARKUP_KEY_PREFIX}{event.job_id}")
-                        if raw_cb:
-                            cb_str = (
-                                raw_cb.decode("utf-8") if isinstance(raw_cb, bytes) else str(raw_cb)
-                            )
-                            if cb_str:
-                                cancel_kb = InlineKeyboardMarkup(
-                                    inline_keyboard=[
-                                        [InlineKeyboardButton(text="Cancel", callback_data=cb_str)]
-                                    ]
-                                )
-                                cancel_markups[event.job_id] = cancel_kb
-
-                mapped_stage = stage_map.get(event.stage, ProgressStage.DOWNLOADING)
-                await updater.update(
-                    stage=mapped_stage,
-                    title=event.title,
-                    percent=event.percent,
-                    detail=event.detail,
-                    reply_markup=cancel_kb,
-                )
+                elif event.stage == "Superseded" and event.detail:
+                    with contextlib.suppress(
+                        TelegramBadRequest,
+                        TelegramNetworkError,
+                        TelegramRetryAfter,
+                    ):
+                        await bot.edit_message_text(
+                            chat_id=event.chat_id,
+                            message_id=event.message_id,
+                            text=(
+                                "🔄 <b>Replaced by Newer Link</b>\n\n"
+                                f"<blockquote>{escape(event.detail)}</blockquote>"
+                            ),
+                        )
+                elif event.stage in {"Failed", "Cancelled", "Timed Out"}:
+                    fallback_detail = (
+                        "This job was cancelled."
+                        if event.stage == "Cancelled"
+                        else "This download timed out. Please try again."
+                        if event.stage == "Timed Out"
+                        else "Something went wrong while processing this link."
+                    )
+                    with contextlib.suppress(
+                        TelegramBadRequest,
+                        TelegramNetworkError,
+                        TelegramRetryAfter,
+                    ):
+                        await bot.edit_message_text(
+                            chat_id=event.chat_id,
+                            message_id=event.message_id,
+                            text=build_error_card(event.detail or fallback_detail),
+                        )
         except asyncio.CancelledError:
             raise
         except Exception:

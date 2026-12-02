@@ -392,8 +392,10 @@ async def test_group_bypasses_force_join_and_auto_targets_720p_without_quality_p
     )
     job_service.enqueue_processing.assert_awaited_once()
     assert job_service.enqueue_processing.call_args.kwargs["format_signature"] == "mp4_720p"
-    # No quality keyboard sent in group edit
-    assert status_msg.edit_text.call_args.kwargs.get("reply_markup") is None
+    # Group auto-pick keeps static Please wait message without quality keyboard or edits
+    assert "Please wait" in group_msg.answer.call_args.args[0]
+    assert group_msg.answer.call_args.kwargs.get("reply_markup") is None
+    status_msg.edit_text.assert_not_awaited()
 
 
 @pytest.mark.asyncio

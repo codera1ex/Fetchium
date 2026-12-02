@@ -12,7 +12,6 @@ from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions, Message
 from redis.asyncio import Redis
 
 from bot.keyboards.media import (
-    build_cancel_keyboard,
     build_format_keyboard,
     build_multi_item_keyboard,
 )
@@ -25,7 +24,7 @@ from bot.ui.messages import (
     build_multi_item_page_card,
     build_single_item_card,
 )
-from bot.ui.progress import ProgressStage, format_progress_text
+from bot.ui.progress import build_please_wait_message
 from core.config import Settings
 from core.contracts.media import DiscoveryCountKind
 from core.errors.taxonomy import ErrorCode, MediaSaveoError, get_user_safe_message
@@ -33,7 +32,6 @@ from core.logging import bind_request_context, clear_request_context, generate_r
 from core.metrics import record_daily_activity
 from core.providers.format_normalizer import select_group_auto_format
 from core.queue.job_queue import (
-    CANCEL_MARKUP_KEY_PREFIX,
     DEFAULT_STALE_MAX_AGE_SECONDS,
     is_request_stale,
 )
@@ -248,13 +246,7 @@ async def _process_url_intake_impl(
     enqueue_direct = getattr(job_service, "enqueue_direct_download", None)
     if direct_enabled and callable(enqueue_direct):
         status_msg = await send_with_flood_guard(
-            lambda: message.answer(
-                format_progress_text(
-                    stage=ProgressStage.DOWNLOADING,
-                    detail="Starting fast download...",
-                    percent=0.0,
-                ),
-            ),
+            lambda: message.answer(build_please_wait_message()),
             scope="url_status",
             chat_id=message.chat.id,
             max_wait_seconds=5.0,
@@ -275,7 +267,8 @@ async def _process_url_intake_impl(
                     if "skip_rate_limit" in inspect.signature(enqueue_direct).parameters:
                         direct_kwargs["skip_rate_limit"] = True
             job_id_res = enqueue_direct(**direct_kwargs)
-            job_id = await job_id_res if inspect.isawaitable(job_id_res) else str(job_id_res)
+            if inspect.isawaitable(job_id_res):
+                await job_id_res
         except MediaSaveoError as exc:
             await _safe_edit_status(status_msg, build_error_card(exc.user_message))
             return
@@ -285,47 +278,6 @@ async def _process_url_intake_impl(
                 build_error_card(get_user_safe_message(ErrorCode.PROCESSING_FAILED)),
             )
             return
-
-        uid = message.from_user.id
-        target_status_msg = status_msg
-
-        async def _attach_cancel_btn() -> None:
-            wait_kb = await build_cancel_keyboard(
-                store=callback_store,
-                user_id=uid,
-                job_id=job_id,
-            )
-            if redis_client is not None:
-                cancel_btn = wait_kb.inline_keyboard[0][0]
-                if cancel_btn.callback_data:
-                    with contextlib.suppress(Exception):
-                        await redis_client.set(
-                            f"{CANCEL_MARKUP_KEY_PREFIX}{job_id}",
-                            cancel_btn.callback_data,
-                            ex=3600,
-                        )
-            edit_markup = getattr(target_status_msg, "edit_reply_markup", None)
-            if callable(edit_markup):
-                with contextlib.suppress(
-                    TelegramBadRequest,
-                    TelegramNetworkError,
-                    TelegramRetryAfter,
-                ):
-                    res = edit_markup(reply_markup=wait_kb)
-                    if inspect.isawaitable(res):
-                        await res
-                        return
-            await _safe_edit_status(
-                target_status_msg,
-                format_progress_text(
-                    stage=ProgressStage.DOWNLOADING,
-                    detail="Downloading media...",
-                    percent=0.0,
-                ),
-                reply_markup=wait_kb,
-            )
-
-        _fire_bg_ui(_attach_cancel_btn())
         return
 
     supersede_fn = getattr(job_service, "supersede_user_jobs", None)
@@ -335,12 +287,7 @@ async def _process_url_intake_impl(
             await sup_res
 
     status_msg = await send_with_flood_guard(
-        lambda: message.answer(
-            format_progress_text(
-                stage=ProgressStage.DISCOVERING,
-                detail=None if is_group else "Inspecting media link...",
-            ),
-        ),
+        lambda: message.answer(build_please_wait_message()),
         scope="url_status",
         chat_id=message.chat.id,
         max_wait_seconds=5.0,
@@ -387,14 +334,6 @@ async def _process_url_intake_impl(
             target_height=720,
         )
         format_sig = auto_fmt.format_signature if auto_fmt is not None else "mp4_720p"
-        await _safe_edit_status(
-            status_msg,
-            format_progress_text(
-                stage=ProgressStage.DOWNLOADING,
-                title=item.title,
-                percent=0.0,
-            ),
-        )
         try:
             await job_service.enqueue_processing(
                 user_id=message.from_user.id,
@@ -421,21 +360,6 @@ async def _process_url_intake_impl(
                 next((f for f in item.formats if f.is_audio_only), None),
             )
             if audio_fmt is not None:
-                wait_text = format_progress_text(
-                    stage=ProgressStage.DOWNLOADING,
-                    title=item.title,
-                    percent=0.0,
-                )
-                wait_kb = await build_cancel_keyboard(
-                    store=callback_store,
-                    user_id=message.from_user.id,
-                    job_id=job_id,
-                )
-                await _safe_edit_status(
-                    status_msg,
-                    wait_text,
-                    reply_markup=wait_kb,
-                )
                 try:
                     await job_service.enqueue_processing(
                         user_id=message.from_user.id,

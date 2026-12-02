@@ -627,7 +627,7 @@ async def test_bug004_sec006_ban_rate_limit_ordering_and_provider_disable(
     )
     # 1 atomic eval call (not double-charged) and status message was sent
     assert redis.eval_calls == 1
-    assert "Starting fast download" in ok_msg.answer.call_args_list[0].args[0]
+    assert "Please wait" in ok_msg.answer.call_args_list[0].args[0]
 
     # 2nd request triggers rate limit BEFORE sending any "Starting fast download..." message
     rl_msg = MagicMock(spec=Message)
