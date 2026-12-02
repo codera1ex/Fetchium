@@ -1,6 +1,7 @@
 """Async, SSRF-hardened TeraBox share discovery and download provider."""
 
 import contextlib
+import importlib
 import json
 import os
 import re
@@ -167,10 +168,59 @@ def _infer_output_spec(filename: str) -> tuple[OutputKind, bool, str, str]:
     return OutputKind.DOCUMENT, False, (suffix or "bin"), "terabox_document"
 
 
+def _parse_cookie_string(raw_cookie: str | None) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    if not raw_cookie:
+        return parsed
+    for segment in raw_cookie.split(";"):
+        part = segment.strip()
+        if not part or "=" not in part:
+            continue
+        key, val = part.split("=", 1)
+        clean_key = key.strip()
+        if clean_key:
+            parsed[clean_key] = val.strip()
+    return parsed
+
+
+def _error_priority(err: MediaSaveoError) -> int:
+    if err.code == ErrorCode.ACCESS_RESTRICTED:
+        return 3
+    if err.code == ErrorCode.SOURCE_UNAVAILABLE:
+        return 2
+    if err.code == ErrorCode.FILE_TOO_LARGE:
+        return 2
+    return 1
+
+
+def _pick_higher_priority_error(
+    current: MediaSaveoError | None,
+    candidate: MediaSaveoError | None,
+) -> MediaSaveoError | None:
+    if candidate is None:
+        return current
+    if current is None:
+        return candidate
+    if _error_priority(candidate) > _error_priority(current):
+        return candidate
+    return current
+
+
 def _map_terabox_errno(errno: int, errmsg: str = "") -> MediaSaveoError:
     msg_lower = errmsg.lower()
+    if errno == 400141 or "need verify" in msg_lower:
+        return MediaSaveoError(
+            ErrorCode.ACCESS_RESTRICTED,
+            f"TeraBox anti-bot verification required (errno={errno}): {errmsg or 'need verify'}. "
+            "Configure OPERATOR_TERABOX_PROXY_URL or refresh OPERATOR_TERABOX_COOKIE.",
+            user_message=(
+                "TeraBox requested anti-bot verification from this server IP. "
+                "Please try again later or ask the operator to update the TeraBox proxy/cookie."
+            ),
+        )
     if errno in _ACCESS_RESTRICTED_ERRNOS or any(
-        tok in msg_lower for tok in ("password", "passcode", "need pass", "captcha", "login")
+        tok in msg_lower
+        for tok in ("password", "passcode", "need pass", "captcha", "login", "verify", "anti-bot")
     ):
         return MediaSaveoError(
             ErrorCode.ACCESS_RESTRICTED,
@@ -279,31 +329,119 @@ class TeraboxProvider(BaseProviderAdapter):
     def can_handle(self, url: str) -> bool:
         return is_terabox_url(url)
 
-    def _build_headers(self, target_url: str, *, referer: str | None = None) -> dict[str, str]:
+    def _log_api_error(
+        self,
+        endpoint: str,
+        *,
+        errno: int | None = None,
+        errmsg: str = "",
+        status_code: int | None = None,
+        detail: str | None = None,
+    ) -> None:
+        logger.warning(
+            "terabox_api_error",
+            endpoint=endpoint,
+            errno=errno,
+            errmsg=errmsg or None,
+            status_code=status_code,
+            detail=detail,
+            has_terabox_cookie=bool(self._operator_terabox_cookie),
+            has_terabox_proxy=bool(self._operator_terabox_proxy_url),
+        )
+
+    def _cookie_header_for_url(
+        self,
+        target_url: str,
+        client: httpx.AsyncClient | None = None,
+    ) -> str | None:
+        if not _is_terabox_or_cdn_host(target_url):
+            return None
+        cookies = _parse_cookie_string(self._operator_terabox_cookie)
+        if client is not None:
+            target_host = (urlsplit(target_url).hostname or "").strip().lower().rstrip(".")
+            for jar_cookie in client.cookies.jar:
+                if not jar_cookie.name or jar_cookie.value is None:
+                    continue
+                domain = (jar_cookie.domain or "").lstrip(".").lower()
+                domain_matches = (
+                    not domain
+                    or target_host == domain
+                    or (bool(target_host) and target_host.endswith(f".{domain}"))
+                )
+                if domain_matches and (
+                    jar_cookie.name not in cookies or jar_cookie.name.lower() != "ndus"
+                ):
+                    cookies[jar_cookie.name] = jar_cookie.value
+        if not cookies:
+            return None
+        return "; ".join(f"{key}={val}" for key, val in cookies.items())
+
+    def _build_headers(
+        self,
+        target_url: str,
+        *,
+        referer: str | None = None,
+        origin: str | None = None,
+        accept: str | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> dict[str, str]:
         headers = {
             "User-Agent": DEFAULT_BROWSER_USER_AGENT,
-            "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+            "Accept": accept or "application/json, text/plain, */*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
         }
         if referer:
             headers["Referer"] = referer
-        if self._operator_terabox_cookie and _is_terabox_or_cdn_host(target_url):
-            headers["Cookie"] = self._operator_terabox_cookie
+        resolved_origin = origin
+        if not resolved_origin and referer:
+            ref_parts = urlsplit(referer)
+            if ref_parts.scheme and ref_parts.netloc:
+                resolved_origin = f"{ref_parts.scheme}://{ref_parts.netloc}"
+        if resolved_origin:
+            headers["Origin"] = resolved_origin
+        cookie_header = self._cookie_header_for_url(target_url, client)
+        if cookie_header:
+            headers["Cookie"] = cookie_header
         return headers
 
     def _create_managed_client(self, *, timeout_seconds: float) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {
-            "timeout": httpx.Timeout(
-                connect=10.0,
-                read=timeout_seconds,
-                write=15.0,
-                pool=10.0,
-            ),
+        timeout = httpx.Timeout(
+            connect=10.0,
+            read=timeout_seconds,
+            write=15.0,
+            pool=10.0,
+        )
+        base_kwargs: dict[str, Any] = {
+            "timeout": timeout,
             "follow_redirects": False,
         }
-        if self._operator_terabox_proxy_url:
-            kwargs["proxy"] = self._operator_terabox_proxy_url
-        return httpx.AsyncClient(**kwargs)
+        proxy_url = self._operator_terabox_proxy_url
+        if not proxy_url:
+            return httpx.AsyncClient(**base_kwargs)
+
+        try:
+            return httpx.AsyncClient(proxy=proxy_url, **base_kwargs)
+        except ImportError as exc:
+            try:
+                httpx_socks = importlib.import_module("httpx_socks")
+                transport = httpx_socks.AsyncProxyTransport.from_url(proxy_url)
+                return httpx.AsyncClient(transport=transport, **base_kwargs)
+            except ImportError:
+                raise MediaSaveoError(
+                    ErrorCode.PROCESSING_FAILED,
+                    "OPERATOR_TERABOX_PROXY_URL uses a SOCKS proxy, but neither 'socksio' "
+                    "('httpx[socks]') nor 'httpx-socks' is installed.",
+                    user_message=(
+                        "TeraBox SOCKS proxy support requires 'httpx[socks]' or 'httpx-socks' "
+                        "to be installed on the server."
+                    ),
+                ) from exc
+        except ValueError as exc:
+            raise MediaSaveoError(
+                ErrorCode.PROCESSING_FAILED,
+                "OPERATOR_TERABOX_PROXY_URL is invalid or uses an unsupported proxy scheme.",
+                user_message="TeraBox proxy configuration is invalid.",
+            ) from exc
 
     async def _request_with_redirects(
         self,
@@ -312,21 +450,34 @@ class TeraboxProvider(BaseProviderAdapter):
         url: str,
         *,
         params: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
         referer: str | None = None,
+        origin: str | None = None,
+        accept: str | None = None,
     ) -> tuple[ValidatedTarget, httpx.Response]:
         target = await validate_url(
             url,
             allow_non_standard_ports=self._allow_non_standard_ports,
         )
+        current_method = method.upper()
         current_url = target.url
         current_params = params
+        current_data = data
+        current_referer = referer
         for hop in range(1, self._max_redirect_hops + 2):
             await verify_pinned_ip(target)
             response = await client.request(
-                method,
+                current_method,
                 current_url,
                 params=current_params,
-                headers=self._build_headers(current_url, referer=referer),
+                data=current_data,
+                headers=self._build_headers(
+                    current_url,
+                    referer=current_referer,
+                    origin=origin,
+                    accept=accept,
+                    client=client,
+                ),
                 follow_redirects=False,
             )
             if response.is_redirect and "location" in response.headers:
@@ -340,6 +491,9 @@ class TeraboxProvider(BaseProviderAdapter):
                 )
                 current_url = target.url
                 current_params = None
+                if response.status_code in {301, 302, 303} and current_method == "POST":
+                    current_method = "GET"
+                    current_data = None
                 continue
             return target, response
         raise SSRFError("TOO_MANY_REDIRECTS", "Exceeded maximum redirect hops.")
@@ -425,14 +579,17 @@ class TeraboxProvider(BaseProviderAdapter):
                 api_url,
                 params=api_params,
                 referer=share_url,
+                origin=base_origin,
             )
             if api_resp.status_code in {401, 403}:
+                self._log_api_error("/api/shorturlinfo", status_code=api_resp.status_code)
                 raise MediaSaveoError(
                     ErrorCode.ACCESS_RESTRICTED,
                     f"TeraBox API returned HTTP {api_resp.status_code}.",
                     user_message="TeraBox denied access to this link.",
                 )
             if api_resp.status_code >= 400:
+                self._log_api_error("/api/shorturlinfo", status_code=api_resp.status_code)
                 raise MediaSaveoError(
                     ErrorCode.SOURCE_UNAVAILABLE,
                     f"TeraBox API returned HTTP {api_resp.status_code}.",
@@ -440,19 +597,37 @@ class TeraboxProvider(BaseProviderAdapter):
             try:
                 data = api_resp.json()
             except ValueError:
+                self._log_api_error(
+                    "/api/shorturlinfo",
+                    status_code=api_resp.status_code,
+                    detail="invalid_json",
+                )
                 continue
             if not isinstance(data, dict):
+                self._log_api_error(
+                    "/api/shorturlinfo",
+                    status_code=api_resp.status_code,
+                    detail="non_object_json",
+                )
                 continue
             errno = int(data.get("errno") or 0)
+            errmsg = str(data.get("errmsg") or "")
             if errno == 0:
                 payload = data
                 used_shorturl = short_cand
                 break
+            self._log_api_error(
+                "/api/shorturlinfo",
+                errno=errno,
+                errmsg=errmsg,
+                status_code=api_resp.status_code,
+                detail=f"shorturl={short_cand}",
+            )
             # Retry alternate shorturl form (1<surl> vs <surl>) on parameter errors only
             if short_cand != candidates[-1] and errno in {2, -7, -9}:
                 payload = data
                 continue
-            raise _map_terabox_errno(errno, str(data.get("errmsg") or ""))
+            raise _map_terabox_errno(errno, errmsg)
 
         if payload is None:
             if isinstance(embedded, dict) and embedded.get("file_list"):
@@ -520,14 +695,45 @@ class TeraboxProvider(BaseProviderAdapter):
                 list_url,
                 params=list_params,
                 referer=share_url,
+                origin=base_origin,
             )
+            if list_resp.status_code in {401, 403}:
+                self._log_api_error("/share/list", status_code=list_resp.status_code)
+                raise MediaSaveoError(
+                    ErrorCode.ACCESS_RESTRICTED,
+                    f"TeraBox share list returned HTTP {list_resp.status_code}.",
+                    user_message="TeraBox denied access to list files in this link.",
+                )
             if list_resp.status_code >= 400:
+                self._log_api_error("/share/list", status_code=list_resp.status_code)
                 continue
             try:
                 list_data = list_resp.json()
             except ValueError:
+                self._log_api_error(
+                    "/share/list",
+                    status_code=list_resp.status_code,
+                    detail="invalid_json",
+                )
                 continue
-            if not isinstance(list_data, dict) or int(list_data.get("errno") or 0) != 0:
+            if not isinstance(list_data, dict):
+                self._log_api_error(
+                    "/share/list",
+                    status_code=list_resp.status_code,
+                    detail="non_object_json",
+                )
+                continue
+            list_errno = int(list_data.get("errno") or 0)
+            list_errmsg = str(list_data.get("errmsg") or "")
+            if list_errno != 0:
+                self._log_api_error(
+                    "/share/list",
+                    errno=list_errno,
+                    errmsg=list_errmsg,
+                    status_code=list_resp.status_code,
+                )
+                if list_errno in _ACCESS_RESTRICTED_ERRNOS or "need verify" in list_errmsg.lower():
+                    raise _map_terabox_errno(list_errno, list_errmsg)
                 continue
             sub_entries = list_data.get("list")
             if not isinstance(sub_entries, list):
@@ -547,69 +753,486 @@ class TeraboxProvider(BaseProviderAdapter):
             payload["_js_token"] = js_token
         payload["_base_origin"] = base_origin
         payload["_share_url"] = share_url
+        payload["_shorturl"] = used_shorturl
+        payload["_shorturl_candidates"] = candidates
+        payload["_max_items"] = max_items
         return share_url, files, payload
+
+    @staticmethod
+    def _extract_dlink_from_payload(
+        data: dict[str, Any],
+        *,
+        target_fs_id: str | None = None,
+    ) -> str | None:
+        raw_list = data.get("list")
+        if isinstance(raw_list, list):
+            if target_fs_id is not None:
+                for item in raw_list:
+                    if isinstance(item, dict) and str(item.get("fs_id") or "") == target_fs_id:
+                        cand = item.get("dlink")
+                        if isinstance(cand, str) and cand.strip().startswith(
+                            ("http://", "https://")
+                        ):
+                            return cand.strip()
+            for item in raw_list:
+                if isinstance(item, dict) and (target_fs_id is None or len(raw_list) == 1):
+                    cand = item.get("dlink")
+                    if isinstance(cand, str) and cand.strip().startswith(("http://", "https://")):
+                        return cand.strip()
+        for key in ("dlink", "lurl"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip().startswith(("http://", "https://")):
+                return val.strip()
+        return None
+
+    async def _fetch_root_share_list_dlinks(
+        self,
+        client: httpx.AsyncClient,
+        payload: dict[str, Any],
+    ) -> MediaSaveoError | None:
+        if payload.get("_root_list_attempted"):
+            cached = payload.get("_root_list_error")
+            return cached if isinstance(cached, MediaSaveoError) else None
+        payload["_root_list_attempted"] = True
+
+        base_origin = str(payload.get("_base_origin") or "https://www.terabox.com")
+        share_url = str(payload.get("_share_url") or base_origin)
+        used_shorturl = str(payload.get("_shorturl") or "")
+        raw_candidates = payload.get("_shorturl_candidates")
+        candidates: list[str] = (
+            [str(c) for c in raw_candidates if c]
+            if isinstance(raw_candidates, list) and raw_candidates
+            else ([used_shorturl] if used_shorturl else [])
+        )
+        if used_shorturl and used_shorturl in candidates and candidates[0] != used_shorturl:
+            candidates = [used_shorturl, *[c for c in candidates if c != used_shorturl]]
+        if not candidates:
+            return None
+
+        max_items = int(payload.get("_max_items") or 25)
+        list_url = f"{base_origin}/share/list"
+        dlink_map: dict[str, str] = {}
+        fallback_list: list[dict[str, Any]] = []
+        last_err: MediaSaveoError | None = None
+
+        for short_cand in candidates:
+            list_params: dict[str, Any] = {
+                "shorturl": short_cand,
+                "root": "1",
+                "app_id": "250528",
+                "web": "1",
+                "channel": "dubox",
+                "clienttype": "0",
+                "page": "1",
+                "num": str(max(20, min(max_items, 100))),
+                "order": "time",
+                "desc": "1",
+                "showempty": "0",
+            }
+            if payload.get("_js_token"):
+                list_params["jsToken"] = str(payload["_js_token"])
+            if payload.get("shareid"):
+                list_params["shareid"] = str(payload["shareid"])
+            if payload.get("uk"):
+                list_params["uk"] = str(payload["uk"])
+
+            _, list_resp = await self._request_with_redirects(
+                client,
+                "GET",
+                list_url,
+                params=list_params,
+                referer=share_url,
+                origin=base_origin,
+            )
+            if list_resp.status_code in {401, 403}:
+                self._log_api_error("/share/list", status_code=list_resp.status_code)
+                last_err = _pick_higher_priority_error(
+                    last_err,
+                    MediaSaveoError(
+                        ErrorCode.ACCESS_RESTRICTED,
+                        f"TeraBox /share/list returned HTTP {list_resp.status_code}.",
+                        user_message="TeraBox denied access to this share link.",
+                    ),
+                )
+                break
+            if list_resp.status_code >= 400:
+                self._log_api_error("/share/list", status_code=list_resp.status_code)
+                last_err = _pick_higher_priority_error(
+                    last_err,
+                    MediaSaveoError(
+                        ErrorCode.SOURCE_UNAVAILABLE,
+                        f"TeraBox /share/list returned HTTP {list_resp.status_code}.",
+                    ),
+                )
+                break
+            try:
+                list_data = list_resp.json()
+            except ValueError:
+                self._log_api_error(
+                    "/share/list",
+                    status_code=list_resp.status_code,
+                    detail="invalid_json",
+                )
+                break
+            if not isinstance(list_data, dict):
+                self._log_api_error(
+                    "/share/list",
+                    status_code=list_resp.status_code,
+                    detail="non_object_json",
+                )
+                break
+
+            list_errno = int(list_data.get("errno") or 0)
+            list_errmsg = str(list_data.get("errmsg") or "")
+            if list_errno != 0:
+                self._log_api_error(
+                    "/share/list",
+                    errno=list_errno,
+                    errmsg=list_errmsg,
+                    status_code=list_resp.status_code,
+                    detail=f"root=1,shorturl={short_cand}",
+                )
+                mapped = _map_terabox_errno(list_errno, list_errmsg)
+                last_err = _pick_higher_priority_error(last_err, mapped)
+                if mapped.code == ErrorCode.ACCESS_RESTRICTED:
+                    break
+                if short_cand != candidates[-1] and list_errno in {2, -7, -9}:
+                    continue
+                break
+
+            # Backfill missing share metadata if /share/list returned them
+            for meta_key in ("sign", "timestamp", "shareid", "uk"):
+                if not payload.get(meta_key) and list_data.get(meta_key):
+                    payload[meta_key] = list_data[meta_key]
+
+            raw_items = list_data.get("list")
+            if isinstance(raw_items, list):
+                fallback_list = [it for it in raw_items if isinstance(it, dict)]
+                for it in fallback_list:
+                    cand = it.get("dlink")
+                    if (
+                        it.get("fs_id") is not None
+                        and isinstance(cand, str)
+                        and cand.strip().startswith(("http://", "https://"))
+                    ):
+                        dlink_map[str(it["fs_id"])] = cand.strip()
+                if not dlink_map and fallback_list:
+                    self._log_api_error(
+                        "/share/list",
+                        errno=0,
+                        detail="missing_dlink_in_root_list",
+                    )
+            break
+
+        payload["_root_list_dlinks"] = dlink_map
+        payload["_root_list_items"] = fallback_list
+        payload["_root_list_error"] = last_err
+        return last_err
+
+    async def _try_share_streaming_dlink(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        base_origin: str,
+        share_url: str,
+        fs_id: Any,
+        shareid: Any,
+        uk: Any,
+        sign: Any,
+        timestamp: Any,
+        js_token: str | None,
+    ) -> tuple[str | None, MediaSaveoError | None]:
+        if not (fs_id and shareid and uk):
+            return None, None
+        stream_params: dict[str, Any] = {
+            "app_id": "250528",
+            "web": "1",
+            "channel": "dubox",
+            "clienttype": "0",
+            "uk": str(uk),
+            "shareid": str(shareid),
+            "type": "M3U8_AUTO_720",
+            "fid": str(fs_id),
+            "isplayer": "1",
+            "check_blue": "1",
+        }
+        if sign:
+            stream_params["sign"] = str(sign)
+        if timestamp:
+            stream_params["timestamp"] = str(timestamp)
+        if js_token:
+            stream_params["jsToken"] = js_token
+
+        stream_url = f"{base_origin}/share/streaming"
+        target = await validate_url(
+            stream_url,
+            allow_non_standard_ports=self._allow_non_standard_ports,
+        )
+        await verify_pinned_ip(target)
+        async with client.stream(
+            "GET",
+            target.url,
+            params=stream_params,
+            headers=self._build_headers(
+                target.url,
+                referer=share_url,
+                origin=base_origin,
+                client=client,
+            ),
+            follow_redirects=False,
+        ) as resp:
+            if resp.is_redirect and "location" in resp.headers:
+                next_url = urljoin(target.url, resp.headers["location"])
+                hop_target = await validate_redirect_hop(
+                    next_url,
+                    target.url,
+                    hop_count=1,
+                    max_hops=self._max_redirect_hops,
+                    allow_non_standard_ports=self._allow_non_standard_ports,
+                )
+                if ".m3u8" not in hop_target.url.lower():
+                    return hop_target.url, None
+                self._log_api_error(
+                    "/share/streaming",
+                    status_code=resp.status_code,
+                    detail="hls_redirect_only",
+                )
+                return None, None
+
+            if resp.status_code in {401, 403}:
+                self._log_api_error("/share/streaming", status_code=resp.status_code)
+                return None, MediaSaveoError(
+                    ErrorCode.ACCESS_RESTRICTED,
+                    f"TeraBox /share/streaming returned HTTP {resp.status_code}.",
+                )
+            if resp.status_code >= 400:
+                self._log_api_error("/share/streaming", status_code=resp.status_code)
+                return None, None
+
+            ctype = resp.headers.get("content-type", "").lower()
+            clen_raw = resp.headers.get("content-length")
+            if "json" in ctype or (clen_raw and clen_raw.isdigit() and int(clen_raw) <= 65_536):
+                body = await resp.aread()
+                stripped = body.lstrip()
+                if stripped.startswith(b"{"):
+                    try:
+                        stream_json = json.loads(stripped.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        self._log_api_error("/share/streaming", detail="invalid_json")
+                        return None, None
+                    if isinstance(stream_json, dict):
+                        s_errno = int(stream_json.get("errno") or 0)
+                        s_errmsg = str(stream_json.get("errmsg") or "")
+                        if s_errno != 0:
+                            self._log_api_error(
+                                "/share/streaming",
+                                errno=s_errno,
+                                errmsg=s_errmsg,
+                                status_code=resp.status_code,
+                            )
+                            return None, _map_terabox_errno(s_errno, s_errmsg)
+                        cand = self._extract_dlink_from_payload(
+                            stream_json,
+                            target_fs_id=str(fs_id),
+                        )
+                        if cand and ".m3u8" not in cand.lower():
+                            return cand, None
+        return None, None
 
     async def _resolve_dlink_for_entry(
         self,
         client: httpx.AsyncClient,
         entry: dict[str, Any],
         payload: dict[str, Any],
-    ) -> str | None:
+        *,
+        output_kind: OutputKind = OutputKind.DOCUMENT,
+    ) -> tuple[str | None, MediaSaveoError | None]:
         raw_dlink = entry.get("dlink")
         if isinstance(raw_dlink, str) and raw_dlink.strip().startswith(("http://", "https://")):
-            return raw_dlink.strip()
+            return raw_dlink.strip(), None
 
         fs_id = entry.get("fs_id")
+        fs_id_str = str(fs_id) if fs_id is not None else None
+        base_origin = str(payload.get("_base_origin") or "https://www.terabox.com")
+        share_url = str(payload.get("_share_url") or base_origin)
+        best_err: MediaSaveoError | None = None
+
+        # Step 1: Query root /share/list (with root=1) when /api/shorturlinfo returned empty dlink
+        list_err = await self._fetch_root_share_list_dlinks(client, payload)
+        best_err = _pick_higher_priority_error(best_err, list_err)
+        root_dlinks = payload.get("_root_list_dlinks")
+        if isinstance(root_dlinks, dict) and fs_id_str and fs_id_str in root_dlinks:
+            return str(root_dlinks[fs_id_str]), None
+        root_items = payload.get("_root_list_items")
+        if isinstance(root_items, list) and len(root_items) == 1:
+            cand = root_items[0].get("dlink")
+            if isinstance(cand, str) and cand.strip().startswith(("http://", "https://")):
+                return cand.strip(), None
+
         sign = payload.get("sign")
         timestamp = payload.get("timestamp")
         shareid = payload.get("shareid")
         uk = payload.get("uk")
-        base_origin = str(payload.get("_base_origin") or "https://www.terabox.com")
-        share_url = str(payload.get("_share_url") or base_origin)
-        if not (fs_id and sign and timestamp and shareid and uk):
-            return None
+        js_token = str(payload["_js_token"]) if payload.get("_js_token") else None
+        if not (fs_id and shareid and uk):
+            return None, best_err
 
-        dl_params: dict[str, Any] = {
+        # Step 2: Try /share/download variants (POST web, GET web, POST mobile clienttype=5)
+        download_attempts: list[tuple[str, str, dict[str, Any], dict[str, Any] | None]] = []
+        if sign and timestamp:
+            web_params: dict[str, Any] = {
+                "app_id": "250528",
+                "web": "1",
+                "channel": "dubox",
+                "clienttype": "0",
+                "sign": str(sign),
+                "timestamp": str(timestamp),
+            }
+            if js_token:
+                web_params["jsToken"] = js_token
+            web_form: dict[str, Any] = {
+                "encrypt": "0",
+                "product": "share",
+                "uk": str(uk),
+                "primaryid": str(shareid),
+                "shareid": str(shareid),
+                "fid_list": f"[{fs_id}]",
+                "type": "dlink",
+            }
+            download_attempts.append(("POST", "web_post", web_params, web_form))
+            download_attempts.append(
+                (
+                    "GET",
+                    "web_get",
+                    {**web_params, **web_form},
+                    None,
+                )
+            )
+
+        mobile_params: dict[str, Any] = {
             "app_id": "250528",
             "web": "1",
             "channel": "dubox",
-            "clienttype": "0",
-            "primaryid": str(shareid),
+            "clienttype": "5",
+        }
+        if sign and timestamp:
+            mobile_params["sign"] = str(sign)
+            mobile_params["timestamp"] = str(timestamp)
+        if js_token:
+            mobile_params["jsToken"] = js_token
+        mobile_form: dict[str, Any] = {
+            "encrypt": "0",
+            "product": "share",
             "uk": str(uk),
-            "sign": str(sign),
-            "timestamp": str(timestamp),
+            "primaryid": str(shareid),
+            "shareid": str(shareid),
             "fid_list": f"[{fs_id}]",
         }
-        if payload.get("_js_token"):
-            dl_params["jsToken"] = str(payload["_js_token"])
+        download_attempts.append(("POST", "mobile_post", mobile_params, mobile_form))
 
-        _, dl_resp = await self._request_with_redirects(
-            client,
-            "GET",
-            f"{base_origin}/share/download",
-            params=dl_params,
-            referer=share_url,
-        )
-        if dl_resp.status_code >= 400:
-            return None
-        try:
-            dl_json = dl_resp.json()
-        except ValueError:
-            return None
-        if not isinstance(dl_json, dict) or int(dl_json.get("errno") or 0) != 0:
-            return None
+        for method, variant, req_params, req_data in download_attempts:
+            _, dl_resp = await self._request_with_redirects(
+                client,
+                method,
+                f"{base_origin}/share/download",
+                params=req_params,
+                data=req_data,
+                referer=share_url,
+                origin=base_origin,
+            )
+            if dl_resp.status_code in {401, 403}:
+                self._log_api_error(
+                    "/share/download",
+                    status_code=dl_resp.status_code,
+                    detail=variant,
+                )
+                best_err = _pick_higher_priority_error(
+                    best_err,
+                    MediaSaveoError(
+                        ErrorCode.ACCESS_RESTRICTED,
+                        f"TeraBox /share/download returned HTTP {dl_resp.status_code}.",
+                        user_message="TeraBox denied file download access.",
+                    ),
+                )
+                break
+            if dl_resp.status_code >= 400:
+                self._log_api_error(
+                    "/share/download",
+                    status_code=dl_resp.status_code,
+                    detail=variant,
+                )
+                best_err = _pick_higher_priority_error(
+                    best_err,
+                    MediaSaveoError(
+                        ErrorCode.SOURCE_UNAVAILABLE,
+                        f"TeraBox /share/download returned HTTP {dl_resp.status_code}.",
+                    ),
+                )
+                continue
+            try:
+                dl_json = dl_resp.json()
+            except ValueError:
+                self._log_api_error(
+                    "/share/download",
+                    status_code=dl_resp.status_code,
+                    detail=f"{variant}:invalid_json",
+                )
+                continue
+            if not isinstance(dl_json, dict):
+                self._log_api_error(
+                    "/share/download",
+                    status_code=dl_resp.status_code,
+                    detail=f"{variant}:non_object_json",
+                )
+                continue
 
-        dlink_val = dl_json.get("dlink")
-        if isinstance(dlink_val, str) and dlink_val.strip().startswith(("http://", "https://")):
-            return dlink_val.strip()
-        dl_list = dl_json.get("list")
-        if isinstance(dl_list, list):
-            for item in dl_list:
-                if isinstance(item, dict):
-                    cand = item.get("dlink")
-                    if isinstance(cand, str) and cand.strip().startswith(("http://", "https://")):
-                        return cand.strip()
-        return None
+            dl_errno = int(dl_json.get("errno") or 0)
+            dl_errmsg = str(dl_json.get("errmsg") or "")
+            if dl_errno != 0:
+                self._log_api_error(
+                    "/share/download",
+                    errno=dl_errno,
+                    errmsg=dl_errmsg,
+                    status_code=dl_resp.status_code,
+                    detail=variant,
+                )
+                mapped = _map_terabox_errno(dl_errno, dl_errmsg)
+                best_err = _pick_higher_priority_error(best_err, mapped)
+                if mapped.code == ErrorCode.ACCESS_RESTRICTED:
+                    break
+                continue
+
+            dlink = self._extract_dlink_from_payload(dl_json, target_fs_id=fs_id_str)
+            if dlink:
+                return dlink, None
+            self._log_api_error(
+                "/share/download",
+                errno=0,
+                errmsg=dl_errmsg,
+                status_code=dl_resp.status_code,
+                detail=f"{variant}:missing_dlink",
+            )
+
+        # Step 3: Probe /share/streaming for direct video stream fallback if not access-blocked
+        if output_kind == OutputKind.VIDEO_MP4 and (
+            best_err is None or best_err.code != ErrorCode.ACCESS_RESTRICTED
+        ):
+            stream_dlink, stream_err = await self._try_share_streaming_dlink(
+                client,
+                base_origin=base_origin,
+                share_url=share_url,
+                fs_id=fs_id,
+                shareid=shareid,
+                uk=uk,
+                sign=sign,
+                timestamp=timestamp,
+                js_token=js_token,
+            )
+            if stream_dlink:
+                return stream_dlink, None
+            best_err = _pick_higher_priority_error(best_err, stream_err)
+
+        return None, best_err
 
     async def discover(self, url: str, *, max_items: int = 25) -> DiscoveryResult:
         t_start = time.perf_counter()
@@ -650,6 +1273,7 @@ class TeraboxProvider(BaseProviderAdapter):
 
             items: list[MediaItem] = []
             oversized_count = 0
+            best_resolve_err: MediaSaveoError | None = None
             for idx, entry in enumerate(entries):
                 filename = str(
                     entry.get("server_filename")
@@ -667,14 +1291,21 @@ class TeraboxProvider(BaseProviderAdapter):
                     oversized_count += 1
                     continue
 
-                dlink = await self._resolve_dlink_for_entry(client, entry, payload)
-                if dlink is not None:
-                    await validate_url(
-                        dlink,
-                        allow_non_standard_ports=self._allow_non_standard_ports,
-                    )
-
                 out_kind, is_audio, ext, fmt_sig = _infer_output_spec(filename)
+                dlink, resolve_err = await self._resolve_dlink_for_entry(
+                    client,
+                    entry,
+                    payload,
+                    output_kind=out_kind,
+                )
+                if dlink is None:
+                    best_resolve_err = _pick_higher_priority_error(best_resolve_err, resolve_err)
+                    continue
+                await validate_url(
+                    dlink,
+                    allow_non_standard_ports=self._allow_non_standard_ports,
+                )
+
                 fs_id = str(entry.get("fs_id") or f"item_{len(items)}")
                 thumbs = entry.get("thumbs")
                 thumb_url = None
@@ -713,6 +1344,8 @@ class TeraboxProvider(BaseProviderAdapter):
                     ErrorCode.FILE_TOO_LARGE,
                     f"TeraBox file exceeds configured limit ({self._max_file_size_bytes} bytes).",
                 )
+            if not items and best_resolve_err is not None:
+                raise best_resolve_err
             if not items:
                 raise MediaSaveoError(
                     ErrorCode.FORMAT_UNAVAILABLE,
@@ -856,7 +1489,12 @@ class TeraboxProvider(BaseProviderAdapter):
                 async with client.stream(
                     "GET",
                     current_url,
-                    headers=self._build_headers(current_url, referer=request.source_url),
+                    headers=self._build_headers(
+                        current_url,
+                        referer=request.source_url,
+                        accept="*/*",
+                        client=client,
+                    ),
                     follow_redirects=False,
                 ) as resp:
                     if resp.is_redirect and "location" in resp.headers:

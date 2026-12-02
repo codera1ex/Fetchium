@@ -509,3 +509,314 @@ def test_reap_orphaned_workspaces_keeps_active_downloads_past_10min_dir_age(
     assert removed == 1
     assert active_ws.exists()
     assert not stale_ws.exists()
+
+
+@pytest.mark.asyncio
+async def test_terabox_empty_dlink_resolved_via_root_share_list_and_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "core.providers.terabox_provider.validate_url",
+        AsyncMock(side_effect=lambda url, **_kw: SimpleNamespace(url=url)),
+    )
+    monkeypatch.setattr(
+        "core.providers.terabox_provider.verify_pinned_ip", AsyncMock(return_value=None)
+    )
+
+    seen_calls: list[tuple[str, str, dict[str, str], dict[str, str]]] = []
+    share_download_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal share_download_called
+        url_str = str(request.url)
+        query = dict(request.url.params)
+        seen_calls.append((request.method, url_str, query, dict(request.headers)))
+
+        if request.url.path == "/s/1emptydlink":
+            return httpx.Response(
+                200,
+                headers={"Set-Cookie": "csrfToken=sess_tok_99; Path=/"},
+                text="<script>fn%28%22DEAD1234BEEF5678DEAD1234BEEF5678%22%29</script>",
+            )
+        if request.url.path == "/api/shorturlinfo":
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 0,
+                    "shareid": 9100,
+                    "uk": 1234,
+                    "sign": "sig_empty",
+                    "timestamp": 1700000300,
+                    "list": [
+                        {
+                            "fs_id": 701,
+                            "isdir": 0,
+                            "server_filename": "Lecture.mp4",
+                            "size": 5_000_000,
+                            "dlink": "",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/share/list":
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 0,
+                    "list": [
+                        {
+                            "fs_id": 701,
+                            "isdir": 0,
+                            "server_filename": "Lecture.mp4",
+                            "size": 5_000_000,
+                            "dlink": "https://d.1024terabox.com/file/Lecture.mp4",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/share/download":
+            share_download_called = True
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = TeraboxProvider(
+        operator_terabox_cookie="ndus=operator_secret_val",
+        http_client=client,
+    )
+    try:
+        res = await provider.discover("https://1024terabox.com/s/1emptydlink")
+    finally:
+        await client.aclose()
+
+    assert share_download_called is False
+    assert len(res.items) == 1
+    assert res.items[0].formats[0].direct_url == "https://d.1024terabox.com/file/Lecture.mp4"
+
+    list_calls = [call for call in seen_calls if "/share/list" in call[1]]
+    assert len(list_calls) == 1
+    _method, _url, params, hdrs = list_calls[0]
+    assert params["shorturl"] == "1emptydlink"
+    assert params["root"] == "1"
+    assert params["jsToken"] == "DEAD1234BEEF5678DEAD1234BEEF5678"
+    assert params["app_id"] == "250528"
+    assert params["web"] == "1"
+    assert params["channel"] == "dubox"
+    assert params["clienttype"] == "0"
+    assert hdrs.get("referer") == "https://1024terabox.com/s/1emptydlink"
+    assert hdrs.get("origin") == "https://1024terabox.com"
+    assert "accept-language" in hdrs and "user-agent" in hdrs and "accept" in hdrs
+    cookie_hdr = hdrs.get("cookie", "")
+    assert "ndus=operator_secret_val" in cookie_hdr
+    assert "csrfToken=sess_tok_99" in cookie_hdr
+
+
+@pytest.mark.asyncio
+async def test_terabox_share_download_errno_2_logs_and_surfaces_structured_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "core.providers.terabox_provider.validate_url",
+        AsyncMock(side_effect=lambda url, **_kw: SimpleNamespace(url=url)),
+    )
+    monkeypatch.setattr(
+        "core.providers.terabox_provider.verify_pinned_ip", AsyncMock(return_value=None)
+    )
+
+    logged_warnings: list[tuple[str, dict[str, object]]] = []
+
+    def fake_warning(event: str, **kwargs: object) -> None:
+        logged_warnings.append((event, kwargs))
+
+    monkeypatch.setattr("core.providers.terabox_provider.logger.warning", fake_warning)
+
+    dl_requests: list[tuple[str, str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/s/1dlerr2":
+            return httpx.Response(200, text="<html>ok</html>")
+        if request.url.path == "/api/shorturlinfo":
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 0,
+                    "shareid": 9200,
+                    "uk": 555,
+                    "sign": "sig_err2",
+                    "timestamp": 1700000400,
+                    "list": [
+                        {
+                            "fs_id": 750,
+                            "isdir": 0,
+                            "server_filename": "Archive.zip",
+                            "size": 2_000_000,
+                            "dlink": "",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/share/list":
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 0,
+                    "list": [
+                        {
+                            "fs_id": 750,
+                            "isdir": 0,
+                            "server_filename": "Archive.zip",
+                            "size": 2_000_000,
+                            "dlink": "",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/share/download":
+            dl_requests.append(
+                (request.method, request.content.decode("utf-8"), dict(request.headers))
+            )
+            return httpx.Response(200, json={"errno": 2, "errmsg": "param error"})
+        return httpx.Response(404)
+
+    secret_cookie = "ndus=super_secret_cookie_should_never_log"
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = TeraboxProvider(operator_terabox_cookie=secret_cookie, http_client=client)
+    try:
+        with pytest.raises(MediaSaveoError) as exc_info:
+            await provider.discover("https://1024terabox.com/s/1dlerr2")
+    finally:
+        await client.aclose()
+
+    assert exc_info.value.code == ErrorCode.FORMAT_UNAVAILABLE
+    assert "errno=2" in exc_info.value.detail
+
+    # Verify POST /share/download included form fields & browser Origin/Referer headers
+    assert any(
+        method == "POST"
+        and "encrypt=0" in body
+        and "product=share" in body
+        and "fid_list=%5B750%5D" in body
+        for method, body, _hdrs in dl_requests
+    )
+    assert any(
+        hdrs.get("origin") == "https://1024terabox.com"
+        and hdrs.get("referer") == "https://1024terabox.com/s/1dlerr2"
+        for _m, _b, hdrs in dl_requests
+    )
+
+    # Verify errno/errmsg & endpoint are logged without leaking raw cookie strings
+    assert any(
+        ev == "terabox_api_error"
+        and kw.get("endpoint") == "/share/download"
+        and kw.get("errno") == 2
+        and kw.get("errmsg") == "param error"
+        for ev, kw in logged_warnings
+    )
+    assert all(secret_cookie not in repr(kw) for _ev, kw in logged_warnings)
+
+
+@pytest.mark.asyncio
+async def test_terabox_share_list_400141_need_verify_maps_to_access_restricted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "core.providers.terabox_provider.validate_url",
+        AsyncMock(side_effect=lambda url, **_kw: SimpleNamespace(url=url)),
+    )
+    monkeypatch.setattr(
+        "core.providers.terabox_provider.verify_pinned_ip", AsyncMock(return_value=None)
+    )
+
+    logged_warnings: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(
+        "core.providers.terabox_provider.logger.warning",
+        lambda event, **kwargs: logged_warnings.append((event, kwargs)),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/s/1needverify":
+            return httpx.Response(200, text="<html>ok</html>")
+        if request.url.path == "/api/shorturlinfo":
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 0,
+                    "shareid": 9300,
+                    "uk": 666,
+                    "sign": "sig_verify",
+                    "timestamp": 1700000500,
+                    "list": [
+                        {
+                            "fs_id": 801,
+                            "isdir": 0,
+                            "server_filename": "Video.mp4",
+                            "size": 10_000_000,
+                            "dlink": "",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/share/list":
+            return httpx.Response(200, json={"errno": 400141, "errmsg": "need verify"})
+        if request.url.path == "/share/download":
+            return httpx.Response(200, json={"errno": 2, "errmsg": "param error"})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = TeraboxProvider(operator_terabox_cookie="ndus=verify_cookie", http_client=client)
+    try:
+        with pytest.raises(MediaSaveoError) as exc_info:
+            await provider.discover("https://1024terabox.com/s/1needverify")
+    finally:
+        await client.aclose()
+
+    assert exc_info.value.code == ErrorCode.ACCESS_RESTRICTED
+    assert "400141" in exc_info.value.detail
+    assert "OPERATOR_TERABOX_PROXY_URL" in exc_info.value.detail
+    assert any(
+        ev == "terabox_api_error"
+        and kw.get("endpoint") == "/share/list"
+        and kw.get("errno") == 400141
+        and kw.get("errmsg") == "need verify"
+        for ev, kw in logged_warnings
+    )
+
+
+@pytest.mark.asyncio
+async def test_terabox_socks5_proxy_client_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for proxy_url in (
+        "socks5://127.0.0.1:40000",
+        "socks5h://proxyuser:proxypass@127.0.0.1:40000",
+    ):
+        provider = TeraboxProvider(operator_terabox_proxy_url=proxy_url)
+        client = provider._create_managed_client(timeout_seconds=15.0)
+        try:
+            mount_pools = [
+                (str(pattern.pattern), type(transport._pool).__name__)
+                for pattern, transport in client._mounts.items()
+            ]
+            assert ("all://", "AsyncSOCKSProxy") in mount_pools
+        finally:
+            await client.aclose()
+
+    # Fallback error does not leak proxy credentials when SOCKS transport is unavailable
+    provider_fallback = TeraboxProvider(
+        operator_terabox_proxy_url="socks5://secretuser:secretpass@127.0.0.1:40000"
+    )
+
+    def _raise_socks_import_error(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
+        raise ImportError("socksio missing")
+
+    monkeypatch.setattr(
+        "core.providers.terabox_provider.httpx.AsyncClient", _raise_socks_import_error
+    )
+    monkeypatch.setattr(
+        "core.providers.terabox_provider.importlib.import_module",
+        MagicMock(side_effect=ImportError("httpx_socks missing")),
+    )
+    with pytest.raises(MediaSaveoError) as exc_socks:
+        provider_fallback._create_managed_client(timeout_seconds=15.0)
+    assert exc_socks.value.code == ErrorCode.PROCESSING_FAILED
+    assert "secretpass" not in exc_socks.value.detail
+    assert "secretuser" not in exc_socks.value.detail
